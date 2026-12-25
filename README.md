@@ -2,6 +2,10 @@
 
 A fast, lightweight, local-first tabbed text editor for Windows and Linux.
 
+Notepad in Windows 11 was great for me, super lightweight, tabs, saved tabs
+on restart, even unsaved tabs. But it is just plain text and I could not 
+find one out there that could do rich text/html etc, so here it is.
+
 RichPad opens plain-text files (`.txt`, `.md`, `.log`, `.csv`, …) and web
 content (`.html`, `.htm`) in tabs, preserves formatting when you paste from the
 web, and keeps your session (open tabs + unsaved edits) across restarts. It is
