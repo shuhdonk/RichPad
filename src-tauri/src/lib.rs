@@ -35,10 +35,12 @@ pub struct Tab {
     pub fore_color: String,
     #[serde(default)]
     pub back_color: String,
-    /// The user's text selection when the tab was last captured, stored as
-    /// "startOffset:endOffset" (text offsets within the editor). Empty string
-    /// means no selection. Restored on tab open / app restart. #[serde(default)]
-    /// so old session files deserialize cleanly.
+    /// The text the user had selected in this tab when it was last captured,
+    /// stored as the literal selected text (NOT character offsets). On reopen
+    /// the app finds this text in the tab and re-selects it. Empty string = no
+    /// selection. Works best for plain text; rich-text selections spanning
+    /// block boundaries may not always restore. #[serde(default)] so old
+    /// session files (without this field) deserialize cleanly.
     #[serde(default)]
     pub selection: String,
 }

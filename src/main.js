@@ -69,6 +69,11 @@ function migrateTab(t) {
   if (typeof t.fore_color !== "string") t.fore_color = "";
   if (typeof t.back_color !== "string") t.back_color = "";
   if (typeof t.selection !== "string") t.selection = "";
+  // Older sessions stored t.selection as "start:end" offset strings (e.g.
+  // "12:30"). The current version stores the selected TEXT instead. Clear any
+  // value that looks like an old offset pair so it isn't searched for as
+  // literal text (which could match an unrelated "12:30" in the document).
+  if (/^\d+:\d+$/.test(t.selection)) t.selection = "";
   return t;
 }
 
@@ -263,51 +268,122 @@ function captureEditor() {
 // ---------------------------------------------------------------------------
 
 // Return the current selection's TEXT (not offsets), or "" if there is no
-// (non-collapsed) selection inside the editor.
+// (non-collapsed) selection inside the editor. sel.toString() inserts a real
+// \n for line breaks (<br>, block boundaries), which is what selectTextInEditor
+// searches for.
 function currentSelectionText() {
   const sel = window.getSelection();
   if (!sel || sel.rangeCount === 0) return "";
   const range = sel.getRangeAt(0);
+  // Check BOTH endpoints are inside the editor — a range that starts in the
+  // editor but ends outside it could otherwise capture stray text.
   if (!editor.contains(range.startContainer)) return "";
+  if (!editor.contains(range.endContainer)) return "";
   if (range.collapsed) return ""; // a bare caret is not a selection
-  return sel.toString();
+  const text = sel.toString();
+  // Cap the saved size so a Select-All on a huge file doesn't bloat the
+  // session file / every autosave. 10k chars is far more than any real
+  // "keep this highlighted" selection needs.
+  return text.length > 10000 ? text.slice(0, 10000) : text;
+}
+
+// Build the editor's search string the SAME way sel.toString() does: text from
+// text nodes, plus a \n for every <br> or block-element boundary. Also return a
+// map from each character position in that string back to (text node, offset),
+// so a match can be translated to a DOM range. Block boundaries that correspond
+// to a newline get a map entry pointing at the boundary so ranges can span them.
+function buildSearchableText() {
+  const BLOCK = { DIV: 1, P: 1, H1: 1, H2: 1, H3: 1, H4: 1, H5: 1, H6: 1,
+                  LI: 1, TR: 1, BLOCKQUOTE: 1, PRE: 1 };
+  let full = "";
+  // map[i] = {node, off} for text-node chars; for newline chars introduced by
+  // <br>/block boundaries, map[i] = {br: true} (a range can be placed at the
+  // boundary by targeting the node before/after).
+  const map = [];
+  const walker = document.createTreeWalker(
+    editor,
+    NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT
+  );
+  let node;
+  let needNewline = false; // set after a <br> or block close so the next line starts fresh
+  while ((node = walker.nextNode())) {
+    if (node.nodeType === Node.TEXT_NODE) {
+      for (let i = 0; i < node.length; i++) {
+        full += node.data[i];
+        map.push({ node, off: i });
+      }
+      needNewline = false;
+    } else if (node.nodeName === "BR") {
+      // A <br> renders as a newline in sel.toString().
+      full += "\n";
+      map.push({ br: true });
+      needNewline = false;
+    } else if (BLOCK[node.nodeName]) {
+      // Block elements produce a newline boundary in sel.toString(). We add a
+      // newline only between blocks (not for the very first / empty ones) to
+      // approximate what toString() yields. Mark for the walker to decide.
+      // (Simplified: add a newline after each block's content via the next
+      // block/text; here we add one before processing a block that follows
+      // content.)
+      if (full.length > 0 && !needNewline && full[full.length - 1] !== "\n") {
+        full += "\n";
+        map.push({ br: true });
+      }
+      needNewline = true;
+    }
+  }
+  return { full, map };
 }
 
 // Find `text` in the editor and select the first match. Returns true if a match
-// was found and selected. Searches the editor's concatenated text content and
-// maps the match back onto the underlying text nodes so the selection spans the
-// right DOM range.
+// was found and selected. Builds the search string with the same newline
+// handling as sel.toString() so multi-line selections can be found, then maps
+// the match back onto the underlying text nodes.
 function selectTextInEditor(text) {
   if (!text) return false;
-  // Build the list of text nodes and the full concatenated string.
-  const walker = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT);
-  const nodes = [];
-  let full = "";
-  let node;
-  while ((node = walker.nextNode())) {
-    nodes.push(node);
-    full += node.data;
-  }
+  const { full, map } = buildSearchableText();
   if (full.length === 0) return false;
   const idx = full.indexOf(text);
   if (idx < 0) return false; // text not found (e.g. edited away) — select nothing
   const endIdx = idx + text.length;
-  // Map a character index in `full` to (text node, offset within it).
-  const locate = (charIdx) => {
-    let acc = 0;
-    for (const n of nodes) {
-      if (charIdx < acc + n.length) return { node: n, off: charIdx - acc };
-      acc += n.length;
+  // Resolve a character position to a (node, off) pair, skipping over any
+  // newline-only map entries by clamping to the nearest real text node.
+  const resolve = (charIdx) => {
+    if (charIdx >= map.length) {
+      const last = nodes_end();
+      return last;
     }
-    const last = nodes[nodes.length - 1];
-    return { node: last, off: last.length };
+    const entry = map[charIdx];
+    if (!entry.br) return { node: entry.node, off: entry.off };
+    // Newline entry: attach to the end of the previous text node (or the start
+    // of the next) so the range boundary is valid.
+    // Find the nearest preceding text-node entry.
+    for (let i = charIdx - 1; i >= 0; i--) {
+      if (!map[i].br) return { node: map[i].node, off: map[i].off + map[i].node.data.length - map[i].off };
+    }
+    for (let i = charIdx + 1; i < map.length; i++) {
+      if (!map[i].br) return { node: map[i].node, off: 0 };
+    }
+    return null;
   };
-  const start = locate(idx);
-  const end = locate(endIdx);
+  const nodes_end = () => {
+    // Fallback: last text node in the editor.
+    const w = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT);
+    let last = null, n;
+    while ((n = w.nextNode())) last = n;
+    return last ? { node: last, off: last.length } : null;
+  };
+  const start = resolve(idx);
+  const end = resolve(endIdx);
+  if (!start || !end) return false;
   const sel = window.getSelection();
   const r = document.createRange();
-  r.setStart(start.node, start.off);
-  r.setEnd(end.node, end.off);
+  try {
+    r.setStart(start.node, start.off);
+    r.setEnd(end.node, end.off);
+  } catch (e) {
+    return false;
+  }
   sel.removeAllRanges();
   sel.addRange(r);
   editor.focus();
@@ -886,20 +962,29 @@ document.addEventListener("selectionchange", () => {
   const t = tabs[active];
   if (!t) return;
   const sel = window.getSelection();
-  if (!sel || sel.rangeCount === 0) return;
+  // rangeCount === 0 means the selection is GONE entirely (e.g. the user
+  // cleared it, or focus moved to a non-selectable area). That's an
+  // unambiguous "no selection" signal — clear the saved selection so a stale
+  // value isn't re-highlighted against the user's intent.
+  if (!sel || sel.rangeCount === 0) {
+    if (t.selection !== "") {
+      t.selection = "";
+      scheduleSave();
+    }
+    return;
+  }
   const range = sel.getRangeAt(0);
   const inEditor = editor.contains(range.startContainer);
 
-  // Only treat selection changes that happen WITHIN the editor as meaningful.
-  // If the selection moved OUTSIDE the editor (e.g. the user clicked a toolbar
-  // button, the tab bar, or focus shifted away), that is NOT a deliberate
-  // deselection — leave t.selection untouched so an incidental focus change
-  // doesn't wipe the selection the user just made.
+  // If there IS a selection but it's OUTSIDE the editor (e.g. the user clicked
+  // a toolbar button, the tab bar, or focus shifted away), that is NOT a
+  // deliberate deselection of the editor's text — leave t.selection untouched
+  // so an incidental focus change doesn't wipe the selection they made. This
+  // is distinct from rangeCount === 0 above, which is a real clear.
   if (!inEditor) return;
 
-  // A real selection = a non-collapsed range inside the editor. A collapsed
-  // caret inside the editor means the user clicked to place the caret (a
-  // genuine deselect) — clear it.
+  // A collapsed caret INSIDE the editor means the user clicked to place the
+  // caret (a genuine deselect) — clear it.
   if (sel.isCollapsed) {
     if (t.selection !== "") {
       t.selection = "";
@@ -909,7 +994,7 @@ document.addEventListener("selectionchange", () => {
   }
 
   const text = currentSelectionText();
-  if (text !== "" && text !== t.selection) {
+  if (text !== t.selection) {
     t.selection = text;
     // Schedule a save so the selection reaches disk (within the autosave
     // debounce) without the user having to type. We do NOT mark the tab dirty
