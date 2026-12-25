@@ -232,115 +232,93 @@ function captureEditor() {
   // switch and a restart (empty string = default).
   t.fore_color = currentFore === "#e8e8e8" ? "" : currentFore;
   t.back_color = currentBack === "transparent" ? "" : currentBack;
-  // Persist the current text selection (as "start:end" text offsets) so it
-  // can be re-selected when the tab reopens or the app restarts.
+  // Persist the current selection's TEXT so it can be re-highlighted when the
+  // tab reopens or the app restarts. We store the actual selected text (not
+  // fragile offsets) and find it again on restore — robust against the DOM
+  // being rewritten (e.g. line breaks changing representation on reload).
   //
-  // IMPORTANT: only overwrite t.selection from a LIVE read when there is
-  // actually a selection. The real-time selectionchange handler keeps
-  // t.selection fresh; but at window-teardown time the WebView may have
-  // already collapsed/cleared the selection, so a blind live read here would
-  // clobber the good value with "" right before the close-time save. If the
-  // live read finds no selection, leave the previously-captured value alone.
-  const liveSel = currentSelectionOffsets();
+  // Only overwrite from a live read when there IS a selection, so a blind read
+  // at window teardown (when the selection is already gone) doesn't wipe the
+  // value the real-time selectionchange handler just captured.
+  const liveSel = currentSelectionText();
   if (liveSel !== "") {
     t.selection = liveSel;
   }
 }
 
-// Build a flat list of the editor's text nodes in document order, with the
-// cumulative character offset at which each node starts. Both the save
-// (currentSelectionOffsets) and restore (restoreSelectionOffsets) paths use
-// this SAME model so they always agree.
-function editorTextNodes() {
-  const walker = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT);
-  const nodes = [];
-  let cum = 0;
-  let node;
-  while ((node = walker.nextNode())) {
-    nodes.push({ node, start: cum });
-    cum += node.length;
-  }
-  return { nodes, total: cum };
-}
+// ---------------------------------------------------------------------------
+// Selection persistence (text-matching, NOT character offsets)
+//
+// We remember the ACTUAL selected TEXT (not fragile character offsets) and, on
+// reopen, find that text in the editor and select the first match. This is far
+// more robust than offsets: it doesn't care whether the app represents line
+// breaks as <br>, <div>, or real \n characters, and it doesn't shift when the
+// DOM is rewritten (e.g. by migrateTab on load). The tradeoff: if the same text
+// appears more than once, the first occurrence is selected — which is correct
+// for the common case (e.g. a unique reference number the user wants kept
+// highlighted).
+//
+// t.selection stores the selected text as a plain string (empty = no
+// selection). The Rust Tab.selection field holds this string.
+// ---------------------------------------------------------------------------
 
-// Map a DOM range endpoint (container + offset) to a raw-text-node offset in
-// the editor's concatenated text. Works for BOTH text-node containers (offset
-// is a character index) and element containers (offset is a child index —
-// browsers produce this for Select-All and some cross-block selections),
-// because we measure with a Range from the editor start to the boundary and
-// read its text length. Returns the character offset, or -1 if the container
-// is outside the editor.
-function endpointToOffset(container, off) {
-  if (!editor.contains(container)) return -1;
-  const r = document.createRange();
-  r.selectNodeContents(editor); // start at the editor's beginning
-  r.setEnd(container, off);     // collapse the end to this boundary
-  return r.toString().length;   // text length = character offset
-}
-
-// Return the current selection as "startOffset:endOffset" using the shared
-// raw-text-node offset model. Returns "" if there is no (non-collapsed)
-// selection inside the editor.
-function currentSelectionOffsets() {
+// Return the current selection's TEXT (not offsets), or "" if there is no
+// (non-collapsed) selection inside the editor.
+function currentSelectionText() {
   const sel = window.getSelection();
   if (!sel || sel.rangeCount === 0) return "";
   const range = sel.getRangeAt(0);
   if (!editor.contains(range.startContainer)) return "";
   if (range.collapsed) return ""; // a bare caret is not a selection
-  let start = endpointToOffset(range.startContainer, range.startOffset);
-  let end = endpointToOffset(range.endContainer, range.endOffset);
-  if (start < 0 || end < 0) return "";
-  if (end < start) { const tmp = start; start = end; end = tmp; }
-  return start + ":" + end;
+  return sel.toString();
 }
 
-// Re-apply a saved "start:end" selection after the editor content is rendered.
-// Uses the SAME raw-text-node model as currentSelectionOffsets. Validates that
-// the saved offsets actually fit the CURRENT content before touching the
-// selection — if the content changed since the selection was saved, it leaves
-// the user's existing selection alone instead of clearing it or placing a bogus
-// caret. Focuses the editor so the restored selection renders as an active
-// (blue) highlight.
-function restoreSelectionOffsets(spec) {
-  if (!spec || typeof spec !== "string" || spec.indexOf(":") < 0) return;
-  const parts = spec.split(":");
-  const startOff = parseInt(parts[0], 10);
-  const endOff = parseInt(parts[1], 10);
-  if (isNaN(startOff) || isNaN(endOff)) return;
-  if (startOff < 0 || endOff < startOff) return; // malformed / reversed
-  const { nodes, total } = editorTextNodes();
-  if (total === 0) return;
-  // Validate: the saved selection must fit within the current content. If it
-  // doesn't (content shrank/changed), do NOT clear the user's current
-  // selection — just skip. Clamping would place a bogus caret, which is worse
-  // than leaving things alone.
-  if (endOff > total) return;
-  // Locate the text node + intra-node offset for a given character offset.
-  const locate = (off) => {
-    for (let i = 0; i < nodes.length; i++) {
-      const entry = nodes[i];
-      const rel = off - entry.start;
-      if (rel < entry.node.length) return { node: entry.node, off: rel };
-      // Offset is exactly at this node's end; prefer the next node's start if
-      // one exists (matches how ranges are normally represented), else clamp.
-      if (rel === entry.node.length && i + 1 < nodes.length) {
-        return { node: nodes[i + 1].node, off: 0 };
-      }
+// Find `text` in the editor and select the first match. Returns true if a match
+// was found and selected. Searches the editor's concatenated text content and
+// maps the match back onto the underlying text nodes so the selection spans the
+// right DOM range.
+function selectTextInEditor(text) {
+  if (!text) return false;
+  // Build the list of text nodes and the full concatenated string.
+  const walker = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT);
+  const nodes = [];
+  let full = "";
+  let node;
+  while ((node = walker.nextNode())) {
+    nodes.push(node);
+    full += node.data;
+  }
+  if (full.length === 0) return false;
+  const idx = full.indexOf(text);
+  if (idx < 0) return false; // text not found (e.g. edited away) — select nothing
+  const endIdx = idx + text.length;
+  // Map a character index in `full` to (text node, offset within it).
+  const locate = (charIdx) => {
+    let acc = 0;
+    for (const n of nodes) {
+      if (charIdx < acc + n.length) return { node: n, off: charIdx - acc };
+      acc += n.length;
     }
     const last = nodes[nodes.length - 1];
-    return { node: last.node, off: last.node.length };
+    return { node: last, off: last.length };
   };
-  const start = locate(startOff);
-  const end = locate(endOff);
-  if (!start || !end) return;
+  const start = locate(idx);
+  const end = locate(endIdx);
   const sel = window.getSelection();
   const r = document.createRange();
   r.setStart(start.node, start.off);
   r.setEnd(end.node, end.off);
   sel.removeAllRanges();
   sel.addRange(r);
-  // Focus the editor so the selection renders as an active highlight.
   editor.focus();
+  return true;
+}
+
+// Restore the saved selection (the remembered text) into the editor. Leaves the
+// user's current selection alone if the text can't be found.
+function restoreSelection(text) {
+  if (!text || typeof text !== "string") return;
+  selectTextInEditor(text);
 }
 
 function showActive() {
@@ -356,7 +334,7 @@ function showActive() {
   statusFile.textContent = t.path || "";
   statusMsg.textContent = t.dirty ? "Unsaved changes" : "Ready";
   // Restore this tab's saved text selection (if any) after the content renders.
-  restoreSelectionOffsets(t.selection);
+  restoreSelection(t.selection);
   // Restore THIS tab's colors (persisted in t.fore_color / t.back_color) so
   // the swatches don't reset to default when you switch tabs. Empty string
   // (old sessions, or never-colored tabs) means the default.
@@ -908,24 +886,35 @@ document.addEventListener("selectionchange", () => {
   const t = tabs[active];
   if (!t) return;
   const sel = window.getSelection();
+  if (!sel || sel.rangeCount === 0) return;
+  const range = sel.getRangeAt(0);
+  const inEditor = editor.contains(range.startContainer);
+
+  // Only treat selection changes that happen WITHIN the editor as meaningful.
+  // If the selection moved OUTSIDE the editor (e.g. the user clicked a toolbar
+  // button, the tab bar, or focus shifted away), that is NOT a deliberate
+  // deselection — leave t.selection untouched so an incidental focus change
+  // doesn't wipe the selection the user just made.
+  if (!inEditor) return;
+
   // A real selection = a non-collapsed range inside the editor. A collapsed
-  // cursor (or selection outside the editor) means "no selection".
-  let hasSel = false;
-  let offsets = "";
-  if (sel && sel.rangeCount > 0 && !sel.isCollapsed) {
-    const range = sel.getRangeAt(0);
-    if (editor.contains(range.startContainer)) {
-      hasSel = true;
-      offsets = currentSelectionOffsets();
+  // caret inside the editor means the user clicked to place the caret (a
+  // genuine deselect) — clear it.
+  if (sel.isCollapsed) {
+    if (t.selection !== "") {
+      t.selection = "";
+      scheduleSave();
     }
+    return;
   }
-  const newValue = hasSel ? offsets : "";
-  // Only update + schedule a save when the selection ACTUALLY changed, so we
-  // don't fire a save on every cursor blink. Scheduling the save here means the
-  // selection reaches disk within the autosave debounce (~400ms) instead of
-  // relying on a close-time flush that races window teardown.
-  if (newValue !== t.selection) {
-    t.selection = newValue;
+
+  const text = currentSelectionText();
+  if (text !== "" && text !== t.selection) {
+    t.selection = text;
+    // Schedule a save so the selection reaches disk (within the autosave
+    // debounce) without the user having to type. We do NOT mark the tab dirty
+    // — a selection change is not a content edit — so this won't churn the
+    // file-save path, only the session save.
     scheduleSave();
   }
 });
