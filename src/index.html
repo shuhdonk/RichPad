@@ -4,7 +4,7 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>RichPad</title>
-    <link rel="stylesheet" href="/styles.css" />
+    <link rel="stylesheet" href="./styles.css" />
   </head>
   <body>
     <!-- Menu bar -->
@@ -14,7 +14,7 @@
       <button id="btn-saveas" title="Save As (Ctrl+Shift+S)">Save As</button>
       <button id="btn-restore" title="Restore the most recent automatic backup">Restore backup</button>
       <span class="sep"></span>
-      <button id="btn-paste" title="Paste, keeping web formatting (Ctrl+V)">Paste</button>
+      <button id="btn-paste" title="Paste (Ctrl+V) — plain text for text and Markdown files">Paste</button>
       <span class="sep"></span>
       <button id="btn-font-up" title="Bigger text (Ctrl+=)">A+</button>
       <button id="btn-font-down" title="Smaller text (Ctrl+-)">A-</button>
@@ -60,7 +60,7 @@
 
     <!-- Editor -->
     <div id="editor-wrap">
-      <div id="editor" contenteditable="true" spellcheck="false"></div>
+      <div id="editor" contenteditable="true" aria-label="Rich text" spellcheck="false"></div>
     </div>
 
     <!-- Status bar -->
@@ -70,6 +70,7 @@
       <span id="status-file"></span>
     </div>
 
-    <script src="/main.js"></script>
+    <script src="./editor.js"></script>
+    <script src="./main.js"></script>
   </body>
 </html>

@@ -14,15 +14,6 @@ const { invoke } = window.__TAURI__.core;
 // State
 // ---------------------------------------------------------------------------
 
-// A tab is: { name, path, content, dirty, is_rich, plain }
-//   content  — what the editor shows (HTML). Plain tabs are a <pre> block.
-//   plain    — for plain tabs, the CURRENT plain text (kept in sync on every
-//              edit) so saving round-trips the user's edits, not stale text.
-//   is_rich  — true only when the content is real rich HTML (from a rich
-//              paste or the formatting toolbar). This is an EXPLICIT flag set
-//              at those moments, never inferred from the markup: inferring it
-//              from tags made the renderer's own <br>/<pre> flip plain tabs to
-//              "rich" and corrupt .txt files on save.
 let tabs = [];
 let active = 0;
 let fontScale = 1.0;
@@ -34,51 +25,50 @@ const statusMsg = document.getElementById("status-msg");
 const statusFile = document.getElementById("status-file");
 
 // ---------------------------------------------------------------------------
-// Session (with autosave + rolling backups handled in Rust)
-// ---------------------------------------------------------------------------
 
-async function loadSession() {
-  try {
-    const s = await invoke("load_session");
-    tabs = s.tabs && s.tabs.length ? s.tabs.map(migrateTab) : [newTabObj(1)];
-    active = Math.min(s.active || 0, tabs.length - 1);
-    fontScale = s.font_scale || 1.0;
-  } catch (e) {
-    tabs = [newTabObj(1)];
-    active = 0;
+const pad = window.pad;
+const win = window.__TAURI__.window.getCurrentWindow();
+let ready = false, closing = false, busy = false, revision = 0;
+let pending = Promise.resolve();
+const byId = id => document.getElementById(id);
+const htmlPath = path => /\.html?$/i.test(path);
+const basename = path => path.split(/[\\/]/).pop();
+function pathKey(path) {
+  const normalized = path.replaceAll('\\', '/').toLowerCase();
+  // Compare extended drive and UNC aliases without changing the actual I/O path.
+  if (normalized.startsWith('//?/unc/')) return pathKey('//' + normalized.slice(8));
+  if (/^\/\/\?\/[a-z]:\//.test(normalized)) return pathKey(normalized.slice(4));
+  const root = normalized.match(/^(?:[a-z]:\/|\/\/[^/]+\/[^/]+\/?|\/)/)?.[0] || '';
+  const parts = [];
+  for (const part of normalized.slice(root.length).split('/')) {
+    if (!part || part === '.') continue;
+    if (part === '..') {
+      if (parts.length && parts.at(-1) !== '..') { parts.pop(); continue; }
+      if (root) continue;
+    }
+    parts.push(part);
   }
-  renderTabs();
-  showActive();
+  return root.replace(/\/$/, '') + '|' + parts.join('/');
 }
-
-// Migrate tabs saved by older versions: plain tabs must render as a <pre>
-// block (spacing preserved) and carry their current plain text.
+const samePath = (a,b) => a && b && pathKey(a) === pathKey(b);
+const marker = '<!doctype html><meta charset="utf-8"><!--RichPad2-->';
 function migrateTab(t) {
+  t.fore_color ||= '';
+  t.back_color ||= '';
+  t.selection ||= '';
+  t.bom ||= false;
+  t.stamp ||= null;
+  t.eol ||= (t.plain || '').match(/\r\n?|\n/)?.[0] || '\r\n';
   if (!t.is_rich) {
-    // Older plain tabs stored t.plain as the file's ORIGINAL text while
-    // t.content held the user's newer edits. The editor content is therefore
-    // the fresher source: derive the plain text from it, falling back to
-    // t.plain only when content is empty.
-    let plainText = htmlToPlainText(t.content || "");
-    if (!plainText && typeof t.plain === "string") plainText = t.plain;
-    t.plain = plainText;
-    t.content = plainToPre(plainText);
+    if (!t.plain_version && t.content) t.plain = pad.fromHTML(t.content);
+    t.plain = (t.plain || '').replace(/\r\n?/g,'\n');
+    t.content = '';
+    t.plain_version = 1;
   }
-  // Old session files predate the color fields; default them so showActive
-  // and captureEditor never see undefined.
-  if (typeof t.fore_color !== "string") t.fore_color = "";
-  if (typeof t.back_color !== "string") t.back_color = "";
-  if (typeof t.selection !== "string") t.selection = "";
-  // Older sessions stored t.selection as "start:end" offset strings (e.g.
-  // "12:30"). The current version stores the selected TEXT instead. Clear any
-  // value that looks like an old offset pair so it isn't searched for as
-  // literal text (which could match an unrelated "12:30" in the document).
-  if (/^\d+:\d+$/.test(t.selection)) t.selection = "";
   return t;
 }
-
 function newTabObj(n) {
-  return {
+  return migrateTab({
     name: n === 1 ? "Untitled" : "Untitled " + n,
     path: null,
     content: "",
@@ -88,40 +78,135 @@ function newTabObj(n) {
     fore_color: "",
     back_color: "",
     selection: "",
-  };
+    selection_version: 0,
+    selection_v2: "",
+  });
 }
 
-function sessionObj() {
-  return { tabs, active, font_scale: fontScale };
-}
 
+function captureEditor() {
+  const t = tabs[active];
+  pad.capture(t);
+  t.fore_color = currentFore;
+  t.back_color = currentBack;
+}
 function scheduleSave() {
-  // Debounce so we don't hit disk on every keystroke. Capture the editor
-  // FIRST so the snapshot we save reflects the latest edits (without this,
-  // autosave serialized stale content and rich pastes were lost on restart).
-  if (saveTimer) clearTimeout(saveTimer);
-  saveTimer = setTimeout(() => {
-    captureEditor();
-    invoke("save_session", { session: sessionObj() }).catch((e) => {
-      statusMsg.textContent = "Autosave failed: " + e;
-    });
-  }, 400);
+  if (!ready || closing) return;
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => flush().catch(e => {
+    statusMsg.textContent = 'Session not saved: ' + e;
+  }), 450);
 }
-
-// Flush any pending autosave immediately (used on unload / before close).
-function flushSave() {
-  if (saveTimer) {
-    clearTimeout(saveTimer);
-    saveTimer = null;
+const recoveryWarnings = new Set();
+let omittedWarnings = 0;
+function shortWarning(warning) {
+  const points = Array.from(warning);
+  return points.length <= 320 ? warning : points.slice(0,100).join('')+'…'+points.slice(-210).join('');
+}
+function reportRecovery(warning, autosave = false) {
+  if (!warning) return;
+  statusMsg.textContent = warning;
+  statusMsg.title = warning;
+  if (!autosave) { window.alert(warning); return; }
+  recoveryWarnings.add(warning);
+  if (recoveryWarnings.size > 3) {
+    const cleanup = [...recoveryWarnings].find(w=>w.startsWith('Saved; previous copy retained'));
+    recoveryWarnings.delete(cleanup || recoveryWarnings.values().next().value);
+    omittedWarnings++;
   }
-  captureEditor();
-  invoke("save_session", { session: sessionObj() }).catch(() => {});
 }
-
-// ---------------------------------------------------------------------------
-// Tabs
-// ---------------------------------------------------------------------------
-
+function flush() {
+  clearTimeout(saveTimer);
+  captureEditor();
+  const session = structuredClone({ tabs, active, font_scale: fontScale });
+  pending = pending.catch(() => {}).then(() => invoke('save_session', { session })).then(warning => reportRecovery(warning, true));
+  return pending;
+}
+async function requestClose(event) {
+  event.preventDefault();
+  if (closing) return;
+  if (!ready || busy) { statusMsg.textContent = 'Operation in progress. Please close again when finished.'; return; }
+  closing = true;
+  try {
+    const finalSave = flush();
+    document.body.inert = true;
+    await finalSave;
+    if (recoveryWarnings.size) {
+      const acknowledged = await confirmYes('Session recovery', (omittedWarnings ? omittedWarnings + ' additional warnings. Check RichPad-recovery-* folders beside session.json.\n\n' : '') + [...recoveryWarnings].map(shortWarning).join('\n\n') + '\n\nClose RichPad now?');
+      if (!acknowledged) {
+        document.body.inert = false;
+        closing = false;
+        drainLaunchFiles();
+        return;
+      }
+      recoveryWarnings.clear();
+      omittedWarnings = 0;
+      document.body.inert = true;
+    }
+    const incoming = await invoke('finish_close');
+    if (incoming.length) {
+      closing = false;
+      document.body.inert = false;
+      await exclusive(() => openLaunchFiles(incoming));
+      return;
+    }
+    // The native command exits when no forwarded files remain.
+  } catch (e) {
+    closing = false;
+    document.body.inert = false;
+    statusMsg.textContent = 'Could not close safely: ' + e;
+    drainLaunchFiles();
+  }
+}
+async function exclusive(fn) {
+  if (busy || closing || !ready) return;
+  busy = true;
+  try { await fn(); }
+  catch (e) { statusMsg.textContent = 'Operation failed: ' + e; }
+  finally { busy = false; drainLaunchFiles(); }
+}
+function installSession(s) {
+  tabs = s.tabs?.length ? s.tabs.map(migrateTab) : [newTabObj(1)];
+  active = Math.min(s.active || 0, tabs.length - 1);
+  fontScale = s.font_scale || 1;
+  renderTabs(); showActive();
+}
+let launchPending = false;
+function requestLaunchFiles() {
+  launchPending = true;
+  drainLaunchFiles();
+}
+function drainLaunchFiles() {
+  if (!launchPending || busy || !ready || closing) return;
+  launchPending = false;
+  exclusive(async () => openLaunchFiles(await invoke('take_launch_files')));
+}
+async function openLaunchFiles(paths) {
+    const errors = [];
+    for (const path of paths) {
+      try { await openPath(path); }
+      catch (e) { errors.push(basename(path) + ': ' + e); }
+    }
+    if (errors.length) statusMsg.textContent = errors.join('; ');
+}
+async function boot() {
+  document.body.inert = true;
+  let unlisten;
+  try {
+    unlisten = await win.onCloseRequested(requestClose);
+    await window.__TAURI__.event.listen('richpad-open', requestLaunchFiles);
+    const session = await invoke('load_session');
+    document.body.inert = false;
+    installSession(session);
+    ready = true;
+    pad.surface().focus();
+    requestLaunchFiles();
+  } catch (e) {
+    document.body.inert = true;
+    unlisten?.();
+    statusMsg.textContent = 'Startup failed; session left untouched. ' + e;
+  }
+}
 function renderTabs() {
   tabsEl.innerHTML = "";
   tabs.forEach((t, i) => {
@@ -153,7 +238,7 @@ function renderTabs() {
 }
 
 function switchTab(i) {
-  if (i === active) return;
+  if (busy || closing || i === active) return;
   captureEditor();
   active = i;
   showActive();
@@ -172,6 +257,9 @@ async function confirmYes(title, message) {
 }
 
 function closeTab(i) {
+  if (busy || closing) return;
+  const before = revision;
+  const target = tabs[i];
   // Capture BEFORE inspecting/closing so the dirty check and the stored
   // content reflect the live editor (closing another tab must not clobber
   // the active tab's unsaved edits).
@@ -183,7 +271,7 @@ function closeTab(i) {
       "Unsaved changes",
       "Close \"" + t.name + "\" without saving?\n\nYes = close anyway, No = keep it open."
     ).then((ok) => {
-      if (!ok) return;
+      if (!ok || revision !== before || busy || closing || tabs[i] !== target) return;
       // Re-resolve the index NOW: other tabs may have closed while this
       // dialog was open, so the index captured at click time can be stale.
       // Object identity is stable across splices.
@@ -210,207 +298,33 @@ function doCloseTab(i) {
 }
 
 function addTab() {
+  if (busy || closing) return;
   captureEditor();
-  const n = tabs.length + 1;
+  const names = new Set(tabs.map(t => t.name));
+  let n = 1;
+  while (names.has(n === 1 ? 'Untitled' : 'Untitled ' + n)) n++;
   tabs.push(newTabObj(n));
   active = tabs.length - 1;
   showActive();
   renderTabs();
   scheduleSave();
-  editor.focus();
+  pad.surface().focus();
 }
 
 // ---------------------------------------------------------------------------
-// Editor <-> tab sync
-// ---------------------------------------------------------------------------
-
-function captureEditor() {
-  const t = tabs[active];
-  if (!t) return;
-  t.content = editor.innerHTML;
-  // Keep the plain text in sync so saving a plain tab writes the USER'S
-  // current edits, not the file's original contents.
-  if (!t.is_rich) {
-    t.plain = htmlToPlainText(editor.innerHTML);
-  }
-  // Persist the current swatch colors on the tab so they survive a tab
-  // switch and a restart (empty string = default).
-  t.fore_color = currentFore === "#e8e8e8" ? "" : currentFore;
-  t.back_color = currentBack === "transparent" ? "" : currentBack;
-  // Persist the current selection's TEXT so it can be re-highlighted when the
-  // tab reopens or the app restarts. We store the actual selected text (not
-  // fragile offsets) and find it again on restore — robust against the DOM
-  // being rewritten (e.g. line breaks changing representation on reload).
-  //
-  // Only overwrite from a live read when there IS a selection, so a blind read
-  // at window teardown (when the selection is already gone) doesn't wipe the
-  // value the real-time selectionchange handler just captured.
-  const liveSel = currentSelectionText();
-  if (liveSel !== "") {
-    t.selection = liveSel;
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Selection persistence (text-matching, NOT character offsets)
-//
-// We remember the ACTUAL selected TEXT (not fragile character offsets) and, on
-// reopen, find that text in the editor and select the first match. This is far
-// more robust than offsets: it doesn't care whether the app represents line
-// breaks as <br>, <div>, or real \n characters, and it doesn't shift when the
-// DOM is rewritten (e.g. by migrateTab on load). The tradeoff: if the same text
-// appears more than once, the first occurrence is selected — which is correct
-// for the common case (e.g. a unique reference number the user wants kept
-// highlighted).
-//
-// t.selection stores the selected text as a plain string (empty = no
-// selection). The Rust Tab.selection field holds this string.
-// ---------------------------------------------------------------------------
-
-// Return the current selection's TEXT (not offsets), or "" if there is no
-// (non-collapsed) selection inside the editor. sel.toString() inserts a real
-// \n for line breaks (<br>, block boundaries), which is what selectTextInEditor
-// searches for.
-function currentSelectionText() {
-  const sel = window.getSelection();
-  if (!sel || sel.rangeCount === 0) return "";
-  const range = sel.getRangeAt(0);
-  // Check BOTH endpoints are inside the editor — a range that starts in the
-  // editor but ends outside it could otherwise capture stray text.
-  if (!editor.contains(range.startContainer)) return "";
-  if (!editor.contains(range.endContainer)) return "";
-  if (range.collapsed) return ""; // a bare caret is not a selection
-  const text = sel.toString();
-  // Cap the saved size so a Select-All on a huge file doesn't bloat the
-  // session file / every autosave. 10k chars is far more than any real
-  // "keep this highlighted" selection needs.
-  return text.length > 10000 ? text.slice(0, 10000) : text;
-}
-
-// Build the editor's search string the SAME way sel.toString() does: text from
-// text nodes, plus a \n for every <br> or block-element boundary. Also return a
-// map from each character position in that string back to (text node, offset),
-// so a match can be translated to a DOM range. Block boundaries that correspond
-// to a newline get a map entry pointing at the boundary so ranges can span them.
-function buildSearchableText() {
-  const BLOCK = { DIV: 1, P: 1, H1: 1, H2: 1, H3: 1, H4: 1, H5: 1, H6: 1,
-                  LI: 1, TR: 1, BLOCKQUOTE: 1, PRE: 1 };
-  let full = "";
-  // map[i] = {node, off} for text-node chars; for newline chars introduced by
-  // <br>/block boundaries, map[i] = {br: true} (a range can be placed at the
-  // boundary by targeting the node before/after).
-  const map = [];
-  const walker = document.createTreeWalker(
-    editor,
-    NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT
-  );
-  let node;
-  let needNewline = false; // set after a <br> or block close so the next line starts fresh
-  while ((node = walker.nextNode())) {
-    if (node.nodeType === Node.TEXT_NODE) {
-      for (let i = 0; i < node.length; i++) {
-        full += node.data[i];
-        map.push({ node, off: i });
-      }
-      needNewline = false;
-    } else if (node.nodeName === "BR") {
-      // A <br> renders as a newline in sel.toString().
-      full += "\n";
-      map.push({ br: true });
-      needNewline = false;
-    } else if (BLOCK[node.nodeName]) {
-      // Block elements produce a newline boundary in sel.toString(). We add a
-      // newline only between blocks (not for the very first / empty ones) to
-      // approximate what toString() yields. Mark for the walker to decide.
-      // (Simplified: add a newline after each block's content via the next
-      // block/text; here we add one before processing a block that follows
-      // content.)
-      if (full.length > 0 && !needNewline && full[full.length - 1] !== "\n") {
-        full += "\n";
-        map.push({ br: true });
-      }
-      needNewline = true;
-    }
-  }
-  return { full, map };
-}
-
-// Find `text` in the editor and select the first match. Returns true if a match
-// was found and selected. Builds the search string with the same newline
-// handling as sel.toString() so multi-line selections can be found, then maps
-// the match back onto the underlying text nodes.
-function selectTextInEditor(text) {
-  if (!text) return false;
-  const { full, map } = buildSearchableText();
-  if (full.length === 0) return false;
-  const idx = full.indexOf(text);
-  if (idx < 0) return false; // text not found (e.g. edited away) — select nothing
-  const endIdx = idx + text.length;
-  // Resolve a character position to a (node, off) pair, skipping over any
-  // newline-only map entries by clamping to the nearest real text node.
-  const resolve = (charIdx) => {
-    if (charIdx >= map.length) {
-      const last = nodes_end();
-      return last;
-    }
-    const entry = map[charIdx];
-    if (!entry.br) return { node: entry.node, off: entry.off };
-    // Newline entry: attach to the end of the previous text node (or the start
-    // of the next) so the range boundary is valid.
-    // Find the nearest preceding text-node entry.
-    for (let i = charIdx - 1; i >= 0; i--) {
-      if (!map[i].br) return { node: map[i].node, off: map[i].off + map[i].node.data.length - map[i].off };
-    }
-    for (let i = charIdx + 1; i < map.length; i++) {
-      if (!map[i].br) return { node: map[i].node, off: 0 };
-    }
-    return null;
-  };
-  const nodes_end = () => {
-    // Fallback: last text node in the editor.
-    const w = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT);
-    let last = null, n;
-    while ((n = w.nextNode())) last = n;
-    return last ? { node: last, off: last.length } : null;
-  };
-  const start = resolve(idx);
-  const end = resolve(endIdx);
-  if (!start || !end) return false;
-  const sel = window.getSelection();
-  const r = document.createRange();
-  try {
-    r.setStart(start.node, start.off);
-    r.setEnd(end.node, end.off);
-  } catch (e) {
-    return false;
-  }
-  sel.removeAllRanges();
-  sel.addRange(r);
-  editor.focus();
-  return true;
-}
-
-// Restore the saved selection (the remembered text) into the editor. Leaves the
-// user's current selection alone if the text can't be found.
-function restoreSelection(text) {
-  if (!text || typeof text !== "string") return;
-  selectTextInEditor(text);
-}
-
 function showActive() {
   const t = tabs[active];
   if (!t) return;
   // Switching tabs replaces the editor content, so any saved selection Range
   // from the previous tab is now detached — discard it.
+  closeColorPanel();
   savedEditorSelection = null;
-  editor.innerHTML = t.content;
-  // Plain tabs render inside a <pre> that preserves spacing; rich tabs don't.
-  editor.classList.toggle("plain-mode", !t.is_rich);
+  revision++;
   applyFontScale();
+  pad.show(t);
   statusFile.textContent = t.path || "";
   statusMsg.textContent = t.dirty ? "Unsaved changes" : "Ready";
-  // Restore this tab's saved text selection (if any) after the content renders.
-  restoreSelection(t.selection);
+
   // Restore THIS tab's colors (persisted in t.fore_color / t.back_color) so
   // the swatches don't reset to default when you switch tabs. Empty string
   // (old sessions, or never-colored tabs) means the default.
@@ -423,272 +337,437 @@ function showActive() {
   updateSwatches();
 }
 
+
 function markDirty() {
   const t = tabs[active];
-  if (!t) return;
-  if (!t.dirty) {
-    t.dirty = true;
-    statusMsg.textContent = "Unsaved changes";
-    renderTabs();
-  }
+  revision++;
+  pad.record(t);
+  if (!t.dirty) { t.dirty = true; renderTabs(); }
+  statusMsg.textContent = 'Unsaved changes';
   scheduleSave();
 }
-
-// Promote a plain tab to rich EXPLICITLY — only called when the user pastes
-// HTML or uses the formatting toolbar, never inferred from the markup.
 function promoteToRich() {
   const t = tabs[active];
-  if (!t || t.is_rich) return;
-  // Unwrap the <pre> so the dark code-block styling (black background +
-  // horizontal scrollbar) doesn't apply to a tab the user just made rich.
-  // Literal newlines inside the pre become <br> so line breaks survive the
-  // switch to normal (collapsing) whitespace.
-  //
-  // Rewriting innerHTML destroys the current selection, so save BOTH ends of
-  // the selection (as text offsets within the editor) and restore the full
-  // range after — otherwise a color applied right after promotion would hit a
-  // collapsed caret and color nothing instead of the user's selected text.
-  let html = editor.innerHTML;
-  if (/<pre>/i.test(html)) {
-    const sel = window.getSelection();
-    let startOff = -1, endOff = -1;
-    if (sel && sel.rangeCount > 0) {
-      const range = sel.getRangeAt(0);
-      if (editor.contains(range.startContainer)) {
-        const pre = editor.querySelector("pre");
-        const root = pre || editor;
-        // Helper: text offset of a (container, offset) point within root.
-        const offsetOf = (container, off) => {
-          const r = document.createRange();
-          r.selectNodeContents(root);
-          r.setEnd(container, off);
-          return r.toString().length;
-        };
-        startOff = offsetOf(range.startContainer, range.startOffset);
-        endOff = range.collapsed ? startOff : offsetOf(range.endContainer, range.endOffset);
-      }
-    }
-    html = html.replace(/<pre>/gi, "").replace(/<\/pre>/gi, "").replace(/\n/g, "<br>");
-    editor.innerHTML = html;
-    // Restore the selection at the saved text offsets.
-    if (startOff >= 0) {
-      const walker = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT);
-      // Collect text nodes once, then map offsets to (node, offset) pairs.
-      const nodes = [];
-      let node;
-      while ((node = walker.nextNode())) nodes.push(node);
-      const locate = (off) => {
-        let remaining = off;
-        for (const n of nodes) {
-          if (remaining <= n.length) return { node: n, off: remaining };
-          remaining -= n.length;
-        }
-        return null;
-      };
-      const start = locate(startOff);
-      const end = locate(Math.max(endOff, startOff));
-      const s = window.getSelection();
-      s.removeAllRanges();
-      if (start && end) {
-        const r = document.createRange();
-        r.setStart(start.node, start.off);
-        r.setEnd(end.node, end.off);
-        s.addRange(r);
-      } else {
-        editor.focus();
-      }
-    }
-  }
-  t.is_rich = true;
-  editor.classList.remove("plain-mode");
-}
-
-// ---------------------------------------------------------------------------
-// File operations
-// ---------------------------------------------------------------------------
-
-async function openFile() {
   captureEditor();
-  const path = await invoke("open_file_dialog");
+  if (!t.is_rich) pad.promote(t);
+  applyFontScale();
+  editor.focus();
+  document.execCommand('styleWithCSS', false, true);
+}
+function openFile() { return exclusive(async () => {
+  await openPath(await invoke('open_file_dialog'));
+}); }
+async function openPath(path) {
   if (!path) return;
-  try {
-    const fc = await invoke("read_file", { path });
-    const name = path.split(/[\\/]/).pop();
-    let tab;
-    if (fc.is_html) {
-      // Sanitize HTML files too (opening .html must not run embedded scripts).
-      tab = {
-        name,
-        path,
-        content: await invoke("sanitize_paste", { html: fc.text }),
-        dirty: false,
-        is_rich: true,
-        plain: null,
-        fore_color: "",
-        back_color: "",
-        selection: "",
-      };
-    } else {
-      // Plain text / Markdown: render as a <pre> block so spacing AND
-      // newlines survive; keep the text for faithful saving.
-      tab = {
-        name,
-        path,
-        content: plainToPre(fc.text),
-        dirty: false,
-        is_rich: false,
-        plain: fc.text,
-        fore_color: "",
-        back_color: "",
-        selection: "",
-      };
+  const existing = tabs.findIndex(t => samePath(t.path,path));
+  const current = tabs[existing];
+  function selectExisting() {
+    captureEditor(); active = existing; showActive(); renderTabs(); scheduleSave();
+  }
+  if (current?.dirty) return selectExisting();
+  const f = await invoke('read_file', {path});
+  if (current && (current.dirty || current.stamp === f.stamp)) return selectExisting();
+  const t = newTabObj(1);
+  Object.assign(t, {name:basename(path), path, stamp:f.stamp, bom:f.bom, is_rich:htmlPath(path)});
+  if (t.is_rich) {
+    const own = f.text.startsWith(marker);
+    if (!own && !await confirmYes('Import HTML', 'Unsupported styles and elements may be removed. Import as a new document and leave the original untouched?')) return;
+    t.content = await invoke('sanitize_paste', {html:own ? f.text.slice(marker.length) : f.text});
+    if (own) {
+      const fragment = document.createElement('template');
+      fragment.innerHTML = t.content.replace(/<pre(?:\s[^>]*)?>/gi, tag => tag + '\n');
+      const wrapper = fragment.content.firstElementChild;
+      if (fragment.content.childNodes.length === 1 && wrapper?.tagName === 'DIV' &&
+          wrapper.attributes.length === 1 && wrapper.getAttribute('style') === 'white-space:pre-wrap') {
+        t.content = wrapper.innerHTML;
+      }
     }
-    tabs.push(tab);
-    active = tabs.length - 1;
-    showActive();
-    renderTabs();
-    scheduleSave();
-    statusMsg.textContent = "Opened " + name;
-  } catch (e) {
-    statusMsg.textContent = "Could not open file: " + e;
+    if (!own) { t.path = null; t.stamp = null; t.dirty = true; t.name = t.name.replace(/\.html?$/i, ' - imported.html'); }
+  } else {
+    t.eol = diskEndings(f.text);
+    t.plain = f.text.replace(/\r\n?/g,'\n');
   }
-}
-
-async function saveActive() {
-  const t = tabs[active];
-  if (!t) return;
+  if (current?.dirty) return selectExisting();
   captureEditor();
-  if (!t.path) return saveAs();
-  try {
-    const out = fileContentsFor(t);
-    await invoke("write_file", { path: t.path, contents: out });
-    t.dirty = false;
-    statusMsg.textContent = "Saved " + t.path;
-    renderTabs();
-    scheduleSave();
-  } catch (e) {
-    statusMsg.textContent = "Save failed: " + e;
-  }
+  if (current && t.path) { tabs[existing] = t; active = existing; }
+  else { tabs.push(t); active = tabs.length - 1; }
+  showActive(); renderTabs(); scheduleSave();
 }
-
-async function saveAs() {
-  const t = tabs[active];
-  if (!t) return;
+function diskEndings(text) {
+    const endings = text.match(/\r\n?|\n/g) || [];
+    return endings.every(x => x === endings[0]) ? endings[0] || '\r\n' : endings.map(x => x === '\r\n' ? 'W' : x === '\r' ? 'R' : 'L').join('');
+}
+// Preserve mixed terminators on unchanged lines. Anchor the common prefix
+// and suffix first, then match remaining lines in order, including duplicates.
+function alignEndings(original, text, endings) {
+  const old = original.replace(/\r\n?/g,'\n').split('\n');
+  const next = text.split('\n');
+  const mapped = Array(next.length - 1);
+  let lo = 0, a = old.length-2, b = next.length-2;
+  while (lo <= a && lo <= b && old[lo] === next[lo]) { mapped[lo] = endings[lo]; lo++; }
+  while (a >= lo && b >= lo && old[a] === next[b]) mapped[b--] = endings[a--];
+  // Anchor unique lines by longest increasing subsequence. A duplicate
+  // inserted early must not consume the following unchanged lines.
+  function unique(lines, end) {
+    const map = new Map();
+    for (let i=lo;i<=end;i++) map.set(lines[i],map.has(lines[i]) ? -1 : i);
+    return map;
+  }
+  const left = unique(old,a), right = unique(next,b), tails = [];
+  for (let j=lo;j<=b;j++) {
+    const i = left.get(next[j]);
+    if (!(i >= 0) || right.get(next[j]) !== j) continue;
+    let l=0, h=tails.length;
+    while (l<h) { const mid=(l+h)>>>1; if (tails[mid].i<i) l=mid+1; else h=mid; }
+    tails[l] = {i,j,prev:tails[l-1]};
+  }
+  let endA=a+1, endB=b+1;
+  for (let anchor=tails.at(-1);;anchor=anchor.prev) {
+    const startA=anchor?.i ?? lo-1, startB=anchor?.j ?? lo-1;
+    while (endA>startA+1 && endB>startB+1 && old[endA-1]===next[endB-1]) mapped[--endB]=endings[--endA];
+    for (let j=startB+1;j<endB;j++) mapped[j]=endA-startA===endB-startB ? endings[startA+j-startB] : endings[0];
+    if (!anchor) break;
+    mapped[startB]=endings[startA]; endA=startA; endB=startB;
+  }
+  return mapped.join('');
+}
+function fileText(t, path, original) {
+  // The destination determines the disk format, not the active editor control.
+  const plain = t.is_rich ? null : t.plain;
+  if (htmlPath(path) && !t.is_rich) {
+    const span = document.createElement('span');
+    span.textContent = plain;
+    if (plain.endsWith('\n')) span.append(Object.assign(document.createElement('br'),{className:'pad-caret'}));
+    return marker + '<div style="white-space:pre-wrap">' + span.innerHTML + '</div>';
+  }
+  if (htmlPath(path)) return marker + '<div style="white-space:pre-wrap">' + t.content.replace(/<pre(?:\s[^>]*)?>/gi, '$&\n') + '</div>';
+  let i = 0;
+  const keys = { W:'\r\n', L:'\n', R:'\r' };
+  const text = t.is_rich ? pad.fromHTML(t.content, true) : plain;
+  const endings = original === undefined ? t.eol : alignEndings(original,text,t.eol);
+  let previousCR = false;
+  return text.replace(/\n/g, (_,offset) => {
+    let ending = keys[endings[i++]] || keys[t.eol[0]] || t.eol;
+    // Two adjacent line endings must not fuse into a single CRLF.
+    if (previousCR && text[offset-1] === '\n' && ending === '\n') ending = '\r\n';
+    previousCR = ending === '\r';
+    return ending;
+  });
+}
+function saveActive() { return save(false); }
+function saveAs() { return save(true); }
+function save(as) { return exclusive(async () => {
   captureEditor();
-  const name = t.path ? t.path.split(/[\\/]/).pop() : t.name;
-  const path = await invoke("save_file_dialog", { defaultName: name });
-  if (!path) {
-    statusMsg.textContent = "Save cancelled";
-    return;
+  const t = tabs[active];
+  let path = t.path, expected = t.stamp;
+  if (as || !path) {
+    let defaultName = t.name;
+    if (!path && t.is_rich && !htmlPath(defaultName)) defaultName = defaultName.replace(/\.[^.]+$/, '') + '.html';
+    if (!path && !t.is_rich && !defaultName.includes('.')) defaultName += '.txt';
+    const choice = await invoke('save_file_dialog',{defaultName});
+    if (!choice) return;
+    ({path, expected} = choice);
+    if (expected && !await confirmYes('Replace existing file?', 'Replace the current contents of ' + path + '?')) return;
+  } else if (!expected) {
+    // Older sessions lack a disk fingerprint. Don't silently overwrite a
+    // different file when establishing the baseline for the first time.
+    let disk;
+    try { disk = await invoke('read_file', {path}); }
+    catch (e) { throw 'Use Save As (Ctrl+Shift+S) to save a copy. Original unavailable: ' + e; }
+    expected = disk.stamp;
+    const eol = diskEndings(disk.text);
+    if (disk.text !== fileText({...t,eol},path) && !await confirmYes('Verify existing file',
+        'This older tab has no saved file version. Replace the current contents of ' + path + '?')) return;
+    t.eol = eol;
+    t.bom = disk.bom;
   }
-  const prevPath = t.path;
-  t.path = path;
-  try {
-    const out = fileContentsFor(t);
-    await invoke("write_file", { path, contents: out });
-    t.dirty = false;
-    statusFile.textContent = path;
-    statusMsg.textContent = "Saved " + path;
-    renderTabs();
-    scheduleSave();
-  } catch (e) {
-    // Restore the old path so a failed Save As doesn't leave the tab pointing
-    // at a file it never wrote to.
-    t.path = prevPath;
-    statusMsg.textContent = "Save failed: " + e;
+  let original;
+  if (!htmlPath(path) && /^[WLR]+$/.test(t.eol) && t.path && t.stamp) {
+    try {
+      const disk = await invoke('read_file',{path:t.path});
+      if (disk.stamp === t.stamp) original = disk.text;
+    } catch { /* write_file still checks the destination stamp */ }
   }
+  captureEditor();
+  if (tabs.some(other => other !== t && samePath(path,other.path))) throw 'That file is open in another tab.';
+  const before = revision;
+  const contents = (t.bom ? '\uFEFF' : '') + fileText(t,path,original);
+  let receipt;
+  try { receipt = await invoke('write_file',{path, contents, expected}); }
+  catch (e) {
+    if (/missing or busy/i.test(String(e)) && !/save as/i.test(String(e)))
+      throw 'Use Save As (Ctrl+Shift+S) to save a copy. ' + e;
+    throw e;
+  }
+  if (!htmlPath(path) && /[\r\n]/.test(contents)) t.eol = diskEndings(contents);
+  const stamp = receipt.stamp;
+  Object.assign(t,{stamp, path, name:basename(path), dirty:before !== revision});
+  statusFile.textContent = path;
+  statusMsg.textContent = t.dirty ? 'Saved earlier version; newer changes unsaved'
+    : t.is_rich && !htmlPath(path) ? 'Saved as plain text. Use Save As HTML to keep formatting.' : 'Saved';
+  renderTabs(); scheduleSave();
+  reportRecovery(receipt.warning);
+}); }
+function restoreBackup() { return exclusive(async () => {
+  const before = revision;
+  if (!await confirmYes('Restore backup','Replace all tabs, including unsaved changes, with the latest backup?')) return;
+  clearTimeout(saveTimer);
+  await pending.catch(() => {});
+  let s;
+  try { s = await invoke('restore_backup'); }
+  finally { scheduleSave(); }
+  if (before !== revision) throw 'Document changed; restore canceled.';
+  if (!s?.tabs?.length) { scheduleSave(); throw 'No backup available.'; }
+  installSession(s); scheduleSave();
+}); }
+function pasteRich() { return insertPaste(); }
+// Generate plain alternatives from sanitized elements. Never remove syntax
+// from unrelated plain text: a signed number is not a list marker.
+function matchesRichClipboard(clean, alternative, normalize, raw = alternative, onMatch = null) {
+  let corrected = false;
+  const template = document.createElement('template');
+  // The sanitizer has consumed the HTML parser's optional first PRE newline.
+  template.innerHTML = clean.replace(/<pre(?:\s[^>]*)?>/gi, tag => tag + '\n');
+  const fragment = template.content;
+  function label(n,type) {
+    if (n < 1) return String(n);
+    let str = '';
+    if (type === 'a' || type === 'A') {
+      while (n) { n--; str=String.fromCharCode(97+n%26)+str; n=Math.floor(n/26); }
+    } else if ((type === 'i' || type === 'I') && n<=3999) {
+      for (const [v,c] of [[1000,'m'],[900,'cm'],[500,'d'],[400,'cd'],[100,'c'],[90,'xc'],[50,'l'],[40,'xl'],[10,'x'],[9,'ix'],[5,'v'],[4,'iv'],[1,'i']]) {
+        while(n>=v) { str+=c; n-=v; }
+      }
+    } else return String(n);
+    return type===type.toUpperCase()?str.toUpperCase():str;
+  }
+  const labels = new Map();
+  for (const list of fragment.querySelectorAll('ol')) {
+    let index=list.start;
+    for(const item of list.children) if(item.tagName==='LI') {
+      if(item.hasAttribute('value')) index=item.value;
+      labels.set(item,label(index++,list.type || '1'));
+    }
+  }
+  // Walk the sanitized tree and consume literal text first. Decorations
+  // are optional, paired, and scoped to the corresponding element.
+  // Keep source line boundaries for empty quote lines. A second '>' on
+  // the same line may be literal content, not a second line of decoration.
+  const quoteRows = new Map();
+  if (fragment.querySelector('blockquote')) {
+    let offset=0;
+    for (const row of raw.split(/\r\n?|\n/)) {
+      const value=normalize(row);
+      if (!value) continue;
+      const lead=value.match(/^(?:[-+*•]|\d+[.)]) (?=>)/)?.[0] || '';
+      const quoted=value.slice(lead.length);
+      let prefix=quoted.match(/^(?:> ?)+/)?.[0];
+      if(prefix?.endsWith(' ') && /^[+\-–−]?\d/.test(quoted.slice(prefix.length)) && prefix.startsWith('> >')) {
+        prefix=prefix.slice(0,-2);
+      }
+      // A comparison (>5 or > 5) is not proof of Markdown quotation.
+      if (prefix && (prefix===quoted || (prefix.endsWith(' ') && !/^[+\-–−]?\d/.test(quoted.slice(prefix.length))))) {
+        const depth=prefix.split('>').length-1;
+        quoteRows.set(offset+lead.length,{depth,blank:prefix===quoted,length:quoted.length});
+      }
+      offset+=value.length+1;
+    }
+  }
+  let opening=-1, breaks=0, paragraph=false, previousQuoted=false;
+  let cursor = 0, space = false, quoteDepth = 0, line = true;
+  const at = token => alternative.startsWith(token,cursor);
+  function take(token) {
+    if (!at(token)) return false;
+    cursor += token.length;
+    return true;
+  }
+  function gap() {
+    if(space && cursor && cursor!==opening && alternative[cursor-1] !== ' ' && !take(' '))return false;
+    space=false;
+    if(line && quoteDepth) {
+      let row=quoteRows.get(cursor);
+      while(previousQuoted && row?.blank && row.depth<=quoteDepth && (breaks>1 || paragraph) && quoteRows.has(cursor+row.length+1)) {
+        cursor+=row.length;
+        if(!take(' '))return false;
+        row=quoteRows.get(cursor);
+        breaks--;
+      }
+      previousQuoted=!!row && !row.blank;
+      if(previousQuoted) for(let i=0;i<Math.min(quoteDepth,row.depth);i++) {
+        if(!take('>'))return false;
+        take(' ');
+      }
+    }
+    breaks=0; paragraph=false; line=false;
+    return true;
+  }
+  function visit(node, depth=0) {
+    if(depth>128)return false;
+    if(node.nodeType===Node.TEXT_NODE) {
+      const lines=quoteDepth ? node.data.split(/(\r\n?|\n)/) : [node.data];
+      let edited=false;
+      for(let i=0;i<lines.length;i++) {
+        const part=lines[i];
+        if(i%2){line=space=true;breaks++;continue;}
+        const literal=normalize(part);
+        if(!literal) {space ||= !!part;continue;}
+        space ||= /^\s/u.test(part);
+        if(!gap())return false;
+        if(!take(literal)) {
+          // Keep the clipboard's exact spelling, even when styling splits a
+          // unit, path or command flag. Work in the same NFC representation.
+          const candidate=alternative.slice(cursor,cursor+literal.length);
+          if (node.parentElement?.closest('code,pre,kbd,samp,var') ||
+              /(?:https?:\/\/|www\.|[/\\:@?=])/i.test(literal) ||
+              candidate.toLowerCase()!==literal.toLowerCase())return false;
+          // Apply matching words directly; never index normalized letters
+          // into an unnormalized string or collapse original whitespace.
+          const words=candidate.split(' ');
+          let index=0;
+          const replacement=part.normalize('NFC').replace(/\S+/gu,()=>words[index++]);
+          if(index!==words.length || normalize(replacement)!==candidate)return false;
+          lines[i]=replacement;
+          edited=true;
+          cursor+=literal.length;
+        }
+        space=/\s$/u.test(part);
+      }
+      if(edited){node.data=lines.join('');corrected=true;}
+      return true;
+    }
+    if(node.nodeType!==Node.ELEMENT_NODE)return true;
+    const tag=node.tagName;
+    const block=/^(P|DIV|UL|OL|LI|H[1-6]|PRE|BLOCKQUOTE|BR|HR|TR|TD|TH|SECTION|ARTICLE|DT|DD|DL|ADDRESS|HEADER|FOOTER|FIGCAPTION|FIGURE|NAV|ASIDE|MAIN|CENTER|CAPTION|TABLE)$/.test(tag);
+    if(block)line=space=true;
+    if(tag==='BR')breaks++;
+    else if(block && cursor)paragraph=true;
+    if(tag==='BLOCKQUOTE'){if(!quoteDepth)previousQuoted=false;quoteDepth++;}
+    const style=node.style;
+    const bold=/^(B|STRONG)$/.test(tag) || /^(bold|[6-9]00)$/.test(style.fontWeight);
+    const italic=/^(I|EM)$/.test(tag) || style.fontStyle==='italic';
+    const strike=/^(DEL|S|STRIKE)$/.test(tag) || style.textDecorationLine.includes('line-through');
+    const url=tag==='A' && node.getAttribute('href');
+    const inlineCode=tag==='CODE' && node.parentElement?.tagName!=='PRE';
+    const choices=bold && italic?['***','___','**','__','*','_']:bold?['**','__']:italic?['*','_']:strike?['~~']:inlineCode?['\x60']:[];
+    let wrap='', link=false, outer='', fenced=false;
+    if(choices.length || url || tag==='LI' || tag==='PRE' || /^H[1-6]$/.test(tag)) {
+      let first=node.firstChild;
+      while(first?.firstChild)first=first.firstChild;
+      if(/^\s/u.test(first?.data || ''))space=true;
+      if(!gap())return false;
+      if(tag==='LI') {
+        const number=labels.get(node);
+        const bullets=number ? [number+'. ',number+') '] : ['- ','* ','+ ','• ','◦ ','▪ '];
+        if(number && !node.parentElement.hasAttribute('start') && !node.parentElement.hasAttribute('type') && !node.hasAttribute('value')) bullets.push('1. ');
+        bullets.some(take);
+      }
+      if(/^H[1-6]$/.test(tag))take('#'.repeat(Number(tag[1]))+' ');
+      if(tag==='PRE' && at('\x60\x60\x60')) {
+        const fence=alternative.slice(cursor,cursor+80).match(/^\x60{3}[\w+.#-]* /);
+        if(fence)fenced=take(fence[0]);
+      }
+      if(url) {
+        const child=node.firstElementChild;
+        const wrappers=child && /^(B|STRONG)$/.test(child.tagName) ? ['**','__']
+          : child && /^(I|EM)$/.test(child.tagName) ? ['*','_'] : [];
+        outer=wrappers.find(m=>at(m+'[')) || '';
+        const openerStart=cursor;
+        if(outer)take(outer);
+        const labelText=normalize(node.textContent);
+        link=at('[') && (!at(labelText) || at('['+labelText+']('+url+')')) && take('[');
+        if(!link && outer){cursor=openerStart;outer='';}
+      }
+      for(const marker of choices) {
+        if(!at(marker))continue;
+        const literal=normalize(node.textContent);
+        if(literal && at(literal) && !at(marker+literal+marker))break;
+        take(marker);wrap=marker;break;
+      }
+      if(wrap || link){space=false;opening=cursor;}
+    }
+    for(const child of node.childNodes)if(!visit(child,depth+1))return false;
+    if(wrap && !take(wrap))return false;
+    if(fenced && !take(' \x60\x60\x60'))return false;
+    if(link && !take(']('+url+')'+outer))return false;
+    if(url && !link) {if(!take(' <'+url+'>'))take('<'+url+'>');}
+    if(tag==='BLOCKQUOTE')quoteDepth--;
+    if(block)line=space=true;
+    return true;
+  }
+  for(const node of fragment.childNodes)if(!visit(node))return false;
+  if(cursor!==alternative.length)return false;
+  if(corrected && onMatch)onMatch(template.innerHTML);
+  return true;
 }
-
-// What bytes to write to disk for a tab. Plain tabs write their CURRENT plain
-// text (t.plain, kept in sync on every edit); rich tabs write HTML.
-function fileContentsFor(t) {
-  if (t.is_rich) return t.content;
-  if (typeof t.plain === "string") return t.plain;
-  return htmlToPlainText(t.content);
-}
-
-async function restoreBackup() {
-  const ok = await confirmYes(
-    "Restore backup",
-    "Restore the most recent automatic backup?\n\nYour current tabs will be replaced."
-  );
-  if (!ok) return;
+async function insertPaste(html, text) {
+  const before = revision;
+  const surface = pad.surface();
+  const path = tabs[active].path;
+  const plainFile = path && !htmlPath(path);
+  surface.focus();
+  const position = () => surface === editor ? [getSelection().anchorNode,getSelection().anchorOffset,getSelection().focusNode,getSelection().focusOffset] : [surface.selectionStart,surface.selectionEnd];
+  const start = position();
   try {
-    const s = await invoke("restore_backup");
-    if (!s || !s.tabs || !s.tabs.length) {
-      statusMsg.textContent = "No backup found to restore";
+    if (html === undefined) {
+      for (const item of await navigator.clipboard.read()) {
+        if (item.types.includes('text/html')) html = await (await item.getType('text/html')).text();
+        if (item.types.includes('text/plain')) text = await (await item.getType('text/plain')).text();
+        if (html || text) break;
+      }
+    }
+    // Sanitized markup has already passed through one HTML parser. The
+    // browser consumes one LF after PRE again during insertHTML.
+    let clean = html && !(plainFile && text) && await invoke('sanitize_paste',{html});
+    if (text && clean) {
+      // Clipboard producers often decorate the plain flavor with list
+      // numbers, Markdown or link URLs. Compare the actual words/values,
+      // retaining separator boundaries rather than concatenating them.
+      const normalize = s => s.normalize('NFC').replace(/\s+/gu,' ').trim();
+      const visible = normalize(pad.fromHTML(clean, false, true));
+      const alternative = normalize(text);
+      if (visible !== alternative) {
+        const source = document.createElement('template');
+        source.innerHTML = html;
+        const dropped = 'img,iframe,object,embed,form,input,button,select,textarea,noscript,svg,math,canvas,video,audio,source,track,map,area,base,param,template,slot';
+        const lostText = Array.from(source.content.querySelectorAll(dropped)).some(el => {
+          if (el.localName === 'img') {
+            const alt=normalize(el.getAttribute('alt') || '');
+            // A matching word can just be a decorative logo. An operator
+            // or number may instead have been mistaken for a list label.
+            return alt && !/\p{L}/u.test(alt) && alternative.includes(alt);
+          }
+          return [el.content?.textContent, el.textContent, el.getAttribute('alt'), el.getAttribute('value'), el.getAttribute('aria-label')].some(v=>v?.trim());
+        });
+        if (!visible || lostText || !matchesRichClipboard(clean, alternative, normalize, text, adjusted=>{clean=adjusted;})) clean = '';
+      }
+    }
+    if (text) text = text.replace(/\r\n?/g, '\n');
+    if (plainFile) {
+      if (!text && clean) text = pad.fromHTML(clean, false, true);
+      clean = '';
+    } else if (clean) {
+      clean = clean.replace(/<pre(?:\s[^>]*)?>/gi, tag => tag + '\n');
+    }
+    const now = position();
+    if (closing) return;
+    if (revision !== before || start.some((x,i) => x !== now[i])) {
+      statusMsg.textContent = 'Paste canceled because the document or selection changed. Paste again.';
       return;
     }
-    tabs = s.tabs.map(migrateTab);
-    active = Math.min(s.active || 0, tabs.length - 1);
-    showActive();
-    renderTabs();
-    // Persist the restored session so it survives a restart (the backup read
-    // does not change session.json on its own).
-    scheduleSave();
-    statusMsg.textContent = "Restored " + tabs.length + " tabs from backup";
-  } catch (e) {
-    statusMsg.textContent = "Restore failed: " + e;
-  }
+    captureEditor();
+    if (clean) promoteToRich();
+    if (clean || text) document.execCommand(clean ? 'insertHTML' : 'insertText', false, clean || text);
+  } catch(e) { statusMsg.textContent = 'Paste failed. Try Ctrl+V. ' + e; }
 }
-
-// ---------------------------------------------------------------------------
-// Paste (keeps web formatting) — sanitized by the Rust core
-// ---------------------------------------------------------------------------
-
-async function pasteRich() {
-  editor.focus();
-  let html = "";
-  let text = "";
-  try {
-    // Read the clipboard via the browser; HTML flavor first.
-    const items = await navigator.clipboard.read();
-    for (const item of items) {
-      if (item.types.includes("text/html")) {
-        const blob = await item.getType("text/html");
-        html = await blob.text();
-      } else if (item.types.includes("text/plain") && !text) {
-        const blob = await item.getType("text/plain");
-        text = await blob.text();
-      }
-      if (html) break;
-    }
-  } catch (e) {
-    // Clipboard API blocked (needs a user gesture / permission). The inline
-    // Ctrl+V handler below is the reliable path; tell the user instead of
-    // faking a paste.
-    statusMsg.textContent = "Use Ctrl+V to paste (clipboard permission needed for the button)";
-    return;
-  }
-
-  if (html) {
-    const clean = await invoke("sanitize_paste", { html });
-    promoteToRich();
-    document.execCommand("insertHTML", false, clean);
-    markDirty();
-    statusMsg.textContent = "Pasted with formatting kept";
-  } else if (text) {
-    document.execCommand("insertText", false, text);
-    markDirty();
-    statusMsg.textContent = "Pasted plain text";
-  } else {
-    statusMsg.textContent = "Clipboard is empty";
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Formatting toolbar
-// ---------------------------------------------------------------------------
-
 function runCommand(cmd, val) {
-  editor.focus();
+  if (cmd === 'removeFormat' && !tabs[active].is_rich) return;
+  promoteToRich();
   if (cmd === "formatBlock") {
     document.execCommand("formatBlock", false, "<" + val + ">");
   } else {
     document.execCommand(cmd, false, val || null);
   }
-  // Using the formatting toolbar means the user wants rich output.
-  promoteToRich();
+
   markDirty();
 }
 
@@ -716,9 +795,6 @@ function updateSwatches() {
 }
 
 // Apply a color to the current selection. `target` is "fore" or "back".
-// Promotes a plain tab to rich FIRST (unwrapping the <pre> while preserving
-// the selection) so the span markup renders in normal flow and persists.
-
 // Relative luminance of a hex color (WCAG definition, 0=black, 1=white).
 function relLuminance(hex) {
   const r = parseInt(hex.slice(1, 3), 16) / 255;
@@ -745,11 +821,17 @@ function contrastTextColor(hex) {
   return darkContrast >= lightContrast ? "#1a1a1a" : "#e8e8e8";
 }
 
+let formatting = false;
 function applyColor(target, color) {
-  editor.focus();
+  formatting = true;
+  try { applyColorPair(target, color); }
+  finally { formatting = false; }
+}
+function applyColorPair(target, color) {
+  pad.surface().focus();
   // Restore the saved selection/caret if we have one (the panel button stole
   // focus when it was clicked, collapsing the selection).
-  if (savedEditorSelection) {
+  if (tabs[active].is_rich && savedEditorSelection) {
     const sel = window.getSelection();
     sel.removeAllRanges();
     sel.addRange(savedEditorSelection);
@@ -810,7 +892,7 @@ function openColorPanel(target, btn) {
   // Save the current editor selection/caret so we can restore it after the
   // panel takes focus (clicking a swatch would otherwise lose the caret).
   const sel = window.getSelection();
-  if (sel && sel.rangeCount > 0) {
+  if (tabs[active].is_rich && sel && sel.rangeCount > 0) {
     const range = sel.getRangeAt(0);
     if (editor.contains(range.startContainer)) {
       savedEditorSelection = range.cloneRange();
@@ -879,13 +961,76 @@ document.getElementById("back-color").addEventListener("change", (e) => {
 // dirty. On a PLAIN tab we must NOT promote it to rich (that would make
 // Ctrl+S write HTML markup into a .txt file) and plain text has no color, so
 // we only reset the swatch trackers there.
+function isTransparent(el) {
+  const color = getComputedStyle(el).backgroundColor;
+  return color === 'transparent' || /(?:,|\/)\s*0(?:\.0+)?%?\)$/.test(color) && !color.startsWith('rgb(');
+}
 document.getElementById("btn-clearcolor").addEventListener("click", () => {
-  editor.focus();
+  pad.surface().focus();
   const t = tabs[active];
   if (t && t.is_rich) {
     // Rich tab: actually remove the selection's color + highlight.
-    document.execCommand("foreColor", false, "#e8e8e8");
-    document.execCommand("hiliteColor", false, "transparent");
+    captureEditor();
+    formatting = true;
+    try {
+      // Let Chromium split partial selections; remove only newly applied
+      // marker styles, not bold, italic, or an unselected neighbour's color.
+      const selection = getSelection();
+      if (!selection.isCollapsed && editor.contains(selection.anchorNode)) {
+        // Convert legacy color carriers to ordinary spans. Move block
+        // backgrounds to their text before splitting a partial selection.
+        const range = selection.getRangeAt(0);
+        const saved = [selection.anchorNode,selection.anchorOffset,selection.focusNode,selection.focusOffset];
+        const targets = Array.from(editor.querySelectorAll('mark,font[color],[style]')).filter(el=>range.intersectsNode(el));
+        for (const el of targets) {
+          if (!el.matches('mark,font[color]')) continue;
+          if (el.tagName === 'FONT') {
+            el.style.color ||= el.getAttribute('color'); el.removeAttribute('color');
+          } else {
+            const span = document.createElement('span');
+            span.style.cssText = el.style.cssText;
+            span.style.backgroundColor ||= getComputedStyle(el).backgroundColor;
+            span.style.color ||= getComputedStyle(el).color;
+            if (saved[0] === el) saved[0] = span;
+            if (saved[2] === el) saved[2] = span;
+            span.append(...el.childNodes); el.replaceWith(span);
+          }
+        }
+        for (const el of targets) {
+          if (!el.isConnected || !el.style.backgroundColor || getComputedStyle(el).display === 'inline' || isTransparent(el)) continue;
+          const walker = document.createTreeWalker(el,NodeFilter.SHOW_TEXT), nodes=[];
+          while (walker.nextNode()) nodes.push(walker.currentNode);
+          for (const node of nodes) {
+            let parent = node.parentElement;
+            if (/^(TABLE|THEAD|TBODY|TFOOT|TR|COLGROUP|OL|UL|DL)$/.test(parent.nodeName)) continue;
+            while (parent && parent !== el && (!parent.style.backgroundColor || isTransparent(parent))) parent = parent.parentElement;
+            if (parent !== el) continue;
+            const span = document.createElement('span');
+            span.style.backgroundColor = el.style.backgroundColor;
+            node.replaceWith(span); span.append(node);
+          }
+          el.style.removeProperty('background-color');
+        }
+        if (saved[0].isConnected && saved[2].isConnected) selection.setBaseAndExtent(...saved);
+        const used = new Set(Array.from(editor.querySelectorAll('[style]')).flatMap(el => [el.style.color,el.style.backgroundColor]));
+        document.execCommand('styleWithCSS', false, true);
+        let n = 0, markerColor;
+        do {
+          markerColor = 'rgb(' + [(n >> 16) & 255,(n >> 8) & 255,n & 255].join(', ') + ')';
+          n++;
+        } while (used.has(markerColor));
+        document.execCommand('foreColor', false, markerColor);
+        document.execCommand('hiliteColor', false, markerColor);
+        for (const el of editor.querySelectorAll('[style]')) {
+          if (el.style.color === markerColor) el.style.removeProperty('color');
+          if (el.style.backgroundColor === markerColor) el.style.removeProperty('background-color');
+          if (!el.style.length) el.removeAttribute('style');
+        }
+      } else {
+        document.execCommand('foreColor', false, getComputedStyle(editor).color);
+        document.execCommand('hiliteColor', false, 'transparent');
+      }
+    } finally { formatting = false; }
     markDirty();
   }
   // Reset the tracked current colors + wheel values either way.
@@ -927,11 +1072,13 @@ updateSwatches();
 // ---------------------------------------------------------------------------
 
 function applyFontScale() {
-  editor.style.fontSize = 15 * fontScale + "px";
+  // Lay out either restored surface at its saved scale before scrolling.
+  editor.style.fontSize = byId('plain-editor').style.fontSize = 15 * fontScale + "px";
 }
 
 function changeFont(delta) {
   fontScale = Math.min(3.0, Math.max(0.5, fontScale + delta));
+  pad.zoomView(15 * fontScale);
   applyFontScale();
   scheduleSave();
   statusMsg.textContent = "Text size: " + Math.round(fontScale * 100) + "%";
@@ -950,85 +1097,50 @@ document.getElementById("btn-newtab").addEventListener("click", addTab);
 document.getElementById("btn-font-up").addEventListener("click", () => changeFont(0.1));
 document.getElementById("btn-font-down").addEventListener("click", () => changeFont(-0.1));
 
-editor.addEventListener("input", markDirty);
 
-// Capture the text selection in real-time so it's always fresh, independent of
-// when the app closes. Without this, the selection is only read at captureEditor
-// time (tab switch / save / close), and on close the WebView may have already
-// torn the selection down — so it never gets saved. Updating t.selection on
-// every selectionchange means the current selection is always in the tab object,
-// ready to be persisted by any later save.
-document.addEventListener("selectionchange", () => {
+function historyStep(redo) {
   const t = tabs[active];
-  if (!t) return;
-  const sel = window.getSelection();
-  // rangeCount === 0 means the selection is GONE entirely (e.g. the user
-  // cleared it, or focus moved to a non-selectable area). That's an
-  // unambiguous "no selection" signal — clear the saved selection so a stale
-  // value isn't re-highlighted against the user's intent.
-  if (!sel || sel.rangeCount === 0) {
-    if (t.selection !== "") {
-      t.selection = "";
-      scheduleSave();
+  if (redo ? pad.redo(t) : pad.undo(t)) {
+    revision++; t.dirty = true; renderTabs(); applyFontScale();
+    statusMsg.textContent = 'Unsaved changes'; scheduleSave();
+  }
+}
+for (const surface of [editor, byId('plain-editor')]) {
+  surface.addEventListener('input', () => { if (!formatting) markDirty(); });
+  surface.addEventListener('mouseup', scheduleSave);
+  surface.addEventListener('keyup', scheduleSave);
+  surface.addEventListener('beforeinput', e => {
+    if (formatting) return;
+    captureEditor();
+    // In formatted text files use the same single line break as Enter.
+    // Chromium's soft-break command can append an extra literal LF at EOF.
+    if (surface === editor && e.inputType === 'insertLineBreak' && e.cancelable) {
+      const anchor = getSelection()?.anchorNode;
+      const element = anchor?.nodeType === Node.TEXT_NODE ? anchor.parentElement : anchor;
+      if (htmlPath(tabs[active].path || '') || element?.closest('li,h1,h2,h3,h4,h5,h6,pre,blockquote,td,th')) return;
+      e.preventDefault();
+      document.execCommand('insertParagraph');
+      return;
     }
-    return;
-  }
-  const range = sel.getRangeAt(0);
-  const inEditor = editor.contains(range.startContainer);
-
-  // If there IS a selection but it's OUTSIDE the editor (e.g. the user clicked
-  // a toolbar button, the tab bar, or focus shifted away), that is NOT a
-  // deliberate deselection of the editor's text — leave t.selection untouched
-  // so an incidental focus change doesn't wipe the selection they made. This
-  // is distinct from rangeCount === 0 above, which is a real clear.
-  if (!inEditor) return;
-
-  // A collapsed caret INSIDE the editor means the user clicked to place the
-  // caret (a genuine deselect) — clear it.
-  if (sel.isCollapsed) {
-    if (t.selection !== "") {
-      t.selection = "";
-      scheduleSave();
+    if (['historyUndo','historyRedo'].includes(e.inputType) && e.cancelable) {
+      e.preventDefault(); historyStep(e.inputType === 'historyRedo');
     }
-    return;
-  }
-
-  const text = currentSelectionText();
-  if (text !== t.selection) {
-    t.selection = text;
-    // Schedule a save so the selection reaches disk (within the autosave
-    // debounce) without the user having to type. We do NOT mark the tab dirty
-    // — a selection change is not a content edit — so this won't churn the
-    // file-save path, only the session save.
-    scheduleSave();
-  }
-});
-
-// Ctrl+V: prefer the rich paste path (keeps web formatting).
-editor.addEventListener("paste", (e) => {
-  e.preventDefault();
-  const html = e.clipboardData.getData("text/html");
-  const text = e.clipboardData.getData("text/plain");
-  if (html) {
-    invoke("sanitize_paste", { html }).then((clean) => {
-      promoteToRich();
-      document.execCommand("insertHTML", false, clean);
-      markDirty();
-      statusMsg.textContent = "Pasted with formatting kept";
-    });
-  } else if (text) {
-    document.execCommand("insertText", false, text);
-    markDirty();
-    statusMsg.textContent = "Pasted plain text";
-  }
-});
-
+  });
+  surface.addEventListener('paste', e => {
+    e.preventDefault();
+    const text = e.clipboardData.getData('text/plain');
+    insertPaste(e.clipboardData.getData('text/html'), text);
+  });
+  surface.addEventListener('drop', e => e.preventDefault());
+}
+byId('toolbar').addEventListener('mousedown', e => { if (e.target.closest('button')) e.preventDefault(); });
 // Keyboard shortcuts.
 window.addEventListener("keydown", (e) => {
   const mod = e.ctrlKey || e.metaKey;
-  if (!mod) return;
+  if (!mod || !ready || closing) return;
   const k = e.key.toLowerCase();
-  if (k === "o") { e.preventDefault(); openFile(); }
+  if (k === 'z' || k === 'y') { e.preventDefault(); historyStep(k === 'y' || e.shiftKey); }
+  else if (k === "o") { e.preventDefault(); openFile(); }
   else if (k === "s" && e.shiftKey) { e.preventDefault(); saveAs(); }
   else if (k === "s") { e.preventDefault(); saveActive(); }
   else if (k === "t") { e.preventDefault(); addTab(); }
@@ -1040,51 +1152,4 @@ window.addEventListener("keydown", (e) => {
   else if (k === "u") { e.preventDefault(); runCommand("underline"); }
 });
 
-// Flush the session and warn before closing with unsaved file-less work.
-window.addEventListener("beforeunload", (e) => {
-  flushSave();
-  const unsaved = tabs.some((t) => t.dirty && !t.path);
-  if (unsaved) {
-    e.preventDefault();
-    e.returnValue = "";
-  }
-});
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-function escapeHtml(s) {
-  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-}
-
-// Plain text -> a <pre> block. white-space:pre-wrap (set in CSS on .plain-mode)
-// preserves leading/trailing spaces, tabs and newlines, so indentation and
-// column alignment survive exactly as in the file.
-function plainToPre(text) {
-  return "<pre>" + escapeHtml(text) + "</pre>";
-}
-
-function htmlToPlainText(html) {
-  // innerText on a DETACHED div equals textContent (it drops <br> and block
-  // boundaries), so convert them to newlines FIRST, then read textContent.
-  // Without this, pressing Enter in a plain tab (which emits <br>/<div>)
-  // would lose the newline on save.
-  //
-  // The closing </pre> is NOT converted to a newline: plain-tab content is
-  // always wrapped in <pre> by plainToPre, so turning it into \n would append
-  // a phantom trailing newline on every capture/save and accumulate one per
-  // reload. Strip the <pre> wrapper tags instead, then convert breaks.
-  let inner = html;
-  const preMatch = inner.match(/^\s*<pre>([\s\S]*)<\/pre>\s*$/i);
-  if (preMatch) inner = preMatch[1];
-  const withBreaks = inner
-    .replace(/<br\s*\/?>/gi, "\n")
-    .replace(/<\/(div|p|h[1-6]|li|tr|blockquote)>/gi, "\n");
-  const div = document.createElement("div");
-  div.innerHTML = withBreaks;
-  return div.textContent;
-}
-
-// Boot.
-loadSession();
+boot();

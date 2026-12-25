@@ -8,7 +8,9 @@ Linux).
 
 ## Windows — prebuilt executable (easiest)
 
-1. Download `RichPad.exe` from the [`dist/`](dist) folder.
+1. Download [RichPad.exe](https://github.com/shuhdonk/RichPad/releases/latest/download/RichPad.exe).
+   To upgrade, close RichPad and replace your old executable in the same location.
+   Windows needs the Microsoft Edge WebView2 Runtime.
 2. Put it wherever you like (e.g. `C:\Program Files\RichPad\`) and double-click
    it to run. **No installation is required** — it is a single portable
    executable.
@@ -100,7 +102,6 @@ Tauri CLI (`cargo install tauri-cli`) and run `cargo tauri build` from the
 ## Notes
 
 - **Offline only.** RichPad never uploads your files or session anywhere.
-- **Plain text safety.** `.txt`/`.md`/`.log` files are saved back as plain text
-  by default. Rich formatting is only written for `.html`/`.htm` tabs, or for a
-  tab you explicitly make rich (by pasting web content or using the formatting
-  toolbar) — in that case the file is saved with its HTML content.
+- **Plain text safety.** Save writes text files as UTF-8 plain text even after
+  formatting. To retain rich formatting on disk, use Save As and select an
+  `.html` filename. If the file has changed externally, save a separate copy.

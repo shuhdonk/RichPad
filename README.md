@@ -18,11 +18,17 @@ so it starts in well under a second and uses very little memory.
 
 - **Tabbed editing** — open many files at once; each tab shows a `•` when it
   has unsaved changes.
-- **Faithful plain text** — `.txt`/`.md`/`.log` files open in a layout that
-  preserves leading spaces, tabs and indentation exactly, and saving writes your
-  current edits back as plain text. (A tab only becomes rich text — and would
-  save HTML — if you paste web content or use the formatting toolbar on it.)
-- **Web content** — `.html` files and pasted web pages render as rich text.
+- **Plain text stays plain** — Save writes to the existing file without a
+  Save As dialog. Use Save As with an `.html` extension to keep formatting.
+  UTF-8 BOM and line endings are preserved. Unsupported encodings are rejected.
+- **Selection restoration** — each tab remembers its selection and scroll
+  position across restarts, including repeated words and formatted documents.
+- **Open from Explorer** — files open in the running window. Reopening an
+  unsaved file selects its tab without replacing your edits.
+- **Safer saves** — checks for external changes and stages writes before
+  replacing the original. Session backups are spaced at least five minutes apart.
+- **Web content** — external HTML opens as a sanitized copy. Unsupported
+  formatting may be removed; your original stays untouched unless replaced.
   Pasted content is sanitized: `<script>`, `on*` event handlers and
   `javascript:` URLs are stripped before anything is shown.
 - **Rich text formatting** — bold, italic, underline, strikethrough, headings,
@@ -39,7 +45,8 @@ so it starts in well under a second and uses very little memory.
 
 ## Download & install
 
-A prebuilt Windows executable is in the [`dist/`](dist) folder — see
+Download [RichPad.exe](https://github.com/shuhdonk/RichPad/releases/latest/download/RichPad.exe)
+or use the [`dist/`](dist) folder — see
 [INSTALL.md](INSTALL.md) for step-by-step instructions for Windows and Linux.
 
 ## Building from source
@@ -69,13 +76,23 @@ cargo tauri build
 
 The finished executable / installer lands in `src-tauri/target/release/`.
 
+## Testing
+
+Run `cargo test --locked` from `src-tauri`. For the browser checks install
+Python Playwright and Chromium (`python -m pip install playwright`, then
+`python -m playwright install chromium`). Run each `tests/test_*.py` script
+with Python. For the Windows smoke test, close RichPad, build with
+`cargo build --locked` in `src-tauri`, then run `python tests/native_smoke.py`
+from the repository root. It uses temporary session data and the debug build.
+
 ## Project layout
 
 ```
 RichPad/
 ├── src/                  # Frontend (plain HTML/CSS/JS, no framework)
 │   ├── index.html        # App shell + toolbar
-│   ├── main.js           # All editor / tab / color / session logic
+│   ├── editor.js         # Editing, selections, viewport and undo history
+│   ├── main.js           # Tabs, formatting, file and session commands
 │   └── styles.css        # Dark theme + layout
 ├── src-tauri/            # Rust backend (Tauri)
 │   ├── src/main.rs       # Entry point, window setup
