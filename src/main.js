@@ -235,6 +235,9 @@ function captureEditor() {
 function showActive() {
   const t = tabs[active];
   if (!t) return;
+  // Switching tabs replaces the editor content, so any saved selection Range
+  // from the previous tab is now detached — discard it.
+  savedEditorSelection = null;
   editor.innerHTML = t.content;
   // Plain tabs render inside a <pre> that preserves spacing; rich tabs don't.
   editor.classList.toggle("plain-mode", !t.is_rich);
@@ -546,15 +549,69 @@ function updateSwatches() {
 // Apply a color to the current selection. `target` is "fore" or "back".
 // Promotes a plain tab to rich FIRST (unwrapping the <pre> while preserving
 // the selection) so the span markup renders in normal flow and persists.
+
+// Relative luminance of a hex color (WCAG definition, 0=black, 1=white).
+function relLuminance(hex) {
+  const r = parseInt(hex.slice(1, 3), 16) / 255;
+  const g = parseInt(hex.slice(3, 5), 16) / 255;
+  const b = parseInt(hex.slice(5, 7), 16) / 255;
+  const lin = (c) => (c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4));
+  return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+}
+
+// WCAG contrast ratio between two relative luminances.
+function contrastRatio(l1, l2) {
+  const hi = Math.max(l1, l2);
+  const lo = Math.min(l1, l2);
+  return (hi + 0.05) / (lo + 0.05);
+}
+
+// Choose the text color (dark or light) that gives the HIGHER contrast ratio
+// against the highlight color, so highlighted text is always readable — even
+// on mid-tone highlights where a fixed luminance cutoff would fail.
+function contrastTextColor(hex) {
+  const bg = relLuminance(hex);
+  const darkContrast = contrastRatio(bg, relLuminance("#1a1a1a"));
+  const lightContrast = contrastRatio(bg, relLuminance("#e8e8e8"));
+  return darkContrast >= lightContrast ? "#1a1a1a" : "#e8e8e8";
+}
+
 function applyColor(target, color) {
   editor.focus();
+  // Restore the saved selection/caret if we have one (the panel button stole
+  // focus when it was clicked, collapsing the selection).
+  if (savedEditorSelection) {
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(savedEditorSelection);
+    savedEditorSelection = null;  // consume it
+  }
   promoteToRich();
   if (target === "back") {
     document.execCommand("hiliteColor", false, color);
+    // Highlighted text must stay readable. The default text is near-white,
+    // which is invisible on a LIGHT highlight (yellow, etc.), so pair light
+    // highlights with dark text. But the color input is unrestricted — a DARK
+    // highlight (black/navy) needs LIGHT text instead. Compute luminance and
+    // pick black or white accordingly.
+    // Pick whichever of dark/light gives the HIGHER WCAG contrast ratio
+    // against the highlight, so mid-tones (#999999) don't get low-contrast
+    // light text. A fixed luminance cutoff fails on mid-tones.
+    const textColor = contrastTextColor(color);
+    document.execCommand("foreColor", false, textColor);
     currentBack = color;
+    currentFore = textColor;
     const inp = document.getElementById("back-color");
     if (inp) inp.value = color;
+    const fi = document.getElementById("fore-color");
+    if (fi) fi.value = textColor;
   } else {
+    // Text color. execCommand("foreColor") works for BOTH cases:
+    // - With a selection: recolors the selected text.
+    // - With a collapsed caret: sets the ACTIVE TYPING color, so everything
+    //   typed next inherits it (verified empirically in Chromium/WebView2).
+    // No manual span insertion needed — that approach put typed text outside
+    // the color (reviewer-proven bug).
     document.execCommand("foreColor", false, color);
     currentFore = color;
     const inp = document.getElementById("fore-color");
@@ -563,6 +620,12 @@ function applyColor(target, color) {
   updateSwatches();
   markDirty();
 }
+
+
+
+// Save the editor selection/caret when the color panel opens, so we can
+// restore it when applying a color (clicking the panel button loses focus).
+let savedEditorSelection = null;
 
 // --- Custom color panel: swatches + wheel together -----------------------
 // The OS color wheel is a popup we can't inject into, so the toolbar has two
@@ -575,6 +638,15 @@ const colorPanel = document.getElementById("color-panel");
 
 function openColorPanel(target, btn) {
   colorTarget = target;
+  // Save the current editor selection/caret so we can restore it after the
+  // panel takes focus (clicking a swatch would otherwise lose the caret).
+  const sel = window.getSelection();
+  if (sel && sel.rangeCount > 0) {
+    const range = sel.getRangeAt(0);
+    if (editor.contains(range.startContainer)) {
+      savedEditorSelection = range.cloneRange();
+    }
+  }
   // Position the panel directly below the swatch button that opened it.
   // #color-panel is a SIBLING of #toolbar and no ancestor is positioned, so
   // its absolutely-positioned containing block is the DOCUMENT origin. We
@@ -597,6 +669,10 @@ function openColorPanel(target, btn) {
 
 function closeColorPanel() {
   colorPanel.classList.add("hidden");
+  // Invalidate any saved selection so a stale range from a previous panel
+  // opening can't be restored later (the selection may have moved out of the
+  // editor or to another tab in the meantime).
+  savedEditorSelection = null;
 }
 
 function toggleColorPanel(target, btn) {
