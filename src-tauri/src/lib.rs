@@ -35,6 +35,12 @@ pub struct Tab {
     pub fore_color: String,
     #[serde(default)]
     pub back_color: String,
+    /// The user's text selection when the tab was last captured, stored as
+    /// "startOffset:endOffset" (text offsets within the editor). Empty string
+    /// means no selection. Restored on tab open / app restart. #[serde(default)]
+    /// so old session files deserialize cleanly.
+    #[serde(default)]
+    pub selection: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Default, PartialEq)]
@@ -63,6 +69,7 @@ impl Tab {
             plain: None,
             fore_color: String::new(),
             back_color: String::new(),
+            selection: String::new(),
         }
     }
 }
