@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>RichPad</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <!-- Menu bar -->
+    <div id="menu">
+      <button id="btn-open" title="Open a file (Ctrl+O)">Open</button>
+      <button id="btn-save" title="Save (Ctrl+S)">Save</button>
+      <button id="btn-saveas" title="Save As (Ctrl+Shift+S)">Save As</button>
+      <button id="btn-restore" title="Restore the most recent automatic backup">Restore backup</button>
+      <span class="sep"></span>
+      <button id="btn-paste" title="Paste, keeping web formatting (Ctrl+V)">Paste</button>
+      <span class="sep"></span>
+      <button id="btn-font-up" title="Bigger text (Ctrl+=)">A+</button>
+      <button id="btn-font-down" title="Smaller text (Ctrl+-)">A-</button>
+      <span class="grow"></span>
+      <button id="btn-newtab" title="New tab (Ctrl+T)">+ New tab</button>
+    </div>
+
+    <!-- Formatting toolbar (WYSIWYG controls) -->
+    <div id="toolbar">
+      <button data-cmd="bold" title="Bold (Ctrl+B)"><b>B</b></button>
+      <button data-cmd="italic" title="Italic (Ctrl+I)"><i>I</i></button>
+      <button data-cmd="underline" title="Underline (Ctrl+U)"><u>U</u></button>
+      <button data-cmd="strikeThrough" title="Strikethrough"><s>S</s></button>
+      <span class="sep"></span>
+      <button data-cmd="formatBlock" data-val="h1" title="Heading 1">H1</button>
+      <button data-cmd="formatBlock" data-val="h2" title="Heading 2">H2</button>
+      <button data-cmd="formatBlock" data-val="h3" title="Heading 3">H3</button>
+      <button data-cmd="formatBlock" data-val="p" title="Paragraph">P</button>
+      <span class="sep"></span>
+      <button data-cmd="insertUnorderedList" title="Bulleted list">&bull; List</button>
+      <button data-cmd="insertOrderedList" title="Numbered list">1. List</button>
+      <button data-cmd="insertHorizontalRule" title="Horizontal rule">&mdash;</button>
+      <span class="sep"></span>
+      <button id="btn-textcolor" class="color-swatch-btn" title="Text color"><span id="swatch-fore" class="cs"></span></button>
+      <button id="btn-hilitecolor" class="color-swatch-btn" title="Highlight color"><span id="swatch-back" class="cs"></span></button>
+      <button id="btn-clearcolor" title="Remove color">Clear color</button>
+      <span class="sep"></span>
+      <button data-cmd="removeFormat" title="Clear formatting">Clear format</button>
+    </div>
+
+    <!-- Custom color picker: swatches + wheel together (the OS color wheel is
+         a popup we can't inject into, so we build our own panel). -->
+    <div id="color-panel" class="hidden">
+      <div id="swatches"></div>
+      <div class="cp-row">
+        <label>Text <input type="color" id="fore-color" value="#e8e8e8" /></label>
+        <label>Highlight <input type="color" id="back-color" value="#ffff00" /></label>
+      </div>
+    </div>
+
+    <!-- Tab bar -->
+    <div id="tabs"></div>
+
+    <!-- Editor -->
+    <div id="editor-wrap">
+      <div id="editor" contenteditable="true" spellcheck="false"></div>
+    </div>
+
+    <!-- Status bar -->
+    <div id="status">
+      <span id="status-msg">Ready</span>
+      <span class="grow"></span>
+      <span id="status-file"></span>
+    </div>
+
+    <script src="/main.js"></script>
+  </body>
+</html>
