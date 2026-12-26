@@ -45,9 +45,16 @@ so it starts in well under a second and uses very little memory.
 
 ## Download & install
 
-Download [RichPad.exe](https://github.com/shuhdonk/RichPad/releases/latest/download/RichPad.exe)
-or use the [`dist/`](dist) folder — see
-[INSTALL.md](INSTALL.md) for step-by-step instructions for Windows and Linux.
+- **Windows:** [RichPad.exe](https://github.com/shuhdonk/RichPad/releases/latest/download/RichPad.exe) or the [`dist/`](dist) folder.
+- **Linux (x86-64):** [Download the installer](https://github.com/shuhdonk/RichPad/releases/download/v1.3.0/RichPad-linux-x86_64.sh), then run this in your Downloads folder:
+
+  ```bash
+  bash RichPad-linux-x86_64.sh
+  ```
+
+Search for **RichPad** in your application menu. No Rust, Git or compilation
+needed. See [Linux setup and runtime libraries](INSTALL.md#linux-quick-install)
+or [Windows instructions](INSTALL.md#installing-richpad).
 
 ## Building from source
 

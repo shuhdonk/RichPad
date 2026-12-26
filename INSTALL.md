@@ -1,8 +1,7 @@
 # Installing RichPad
 
-RichPad is a small native app. There are two ways to get it running: run the
-prebuilt Windows executable, or build it yourself from source (Windows or
-Linux).
+Download a prebuilt app for Windows or [Linux x86-64](#linux-quick-install),
+or build from source.
 
 ---
 
@@ -36,6 +35,57 @@ folder up, or delete it to reset the app.
 
 ---
 
+## Linux quick install
+
+1. Close RichPad and [download RichPad-linux-x86_64.sh](https://github.com/shuhdonk/RichPad/releases/download/v1.3.0/RichPad-linux-x86_64.sh).
+2. In your file manager, open a terminal in the download folder and run:
+
+   ```bash
+   bash RichPad-linux-x86_64.sh
+   ```
+
+   Alternatively, if your desktop supports running scripts, mark the download
+   executable in **Properties → Permissions** and choose **Run in Terminal**.
+3. Search your application menu for **RichPad**. On KDE, right-click it to
+   add it to Favorites. Default file associations are up to you.
+
+The script contains the compiled editor and icon. It installs for your account
+only, without sudo, Rust or a source checkout. Run it again to reinstall.
+A previous `/usr/local/bin/richpad` stays in place; use the menu to launch
+this copy. To check the download, get the matching `.sha256` file from
+[Releases](https://github.com/shuhdonk/RichPad/releases/tag/v1.3.0) and run
+`sha256sum -c RichPad-linux-x86_64.sh.sha256` in the same folder before installing.
+
+### System libraries
+
+Built on Ubuntu 24.04 for x86-64 Linux, not ARM. The app uses your system's
+WebKitGTK 4.1 and GTK 3. If the installer lists missing libraries, install the
+runtime packages and try again:
+
+```bash
+# CachyOS / Arch
+sudo pacman -S --needed webkit2gtk-4.1 gtk3 librsvg
+
+# Ubuntu 24.04
+sudo apt install libwebkit2gtk-4.1-0 libgtk-3-0t64 librsvg2-2
+```
+
+Other distributions or older systems may have incompatible library versions.
+If you see a GLIBC version error, build from source below instead of replacing
+system libraries.
+
+### Uninstall the user installation
+
+Close RichPad, then run these commands in Bash. Your tabs and backups are kept.
+
+```bash
+data="${XDG_DATA_HOME:-$HOME/.local/share}"
+launcher="$data/applications/richpad.desktop"
+rm -f -- "$HOME/.local/lib/richpad/richpad" "$HOME/.local/lib/richpad/.installed"
+rm -f -- "$launcher" "$data/icons/hicolor/128x128/apps/richpad.png"
+if [ -f "$launcher.before-richpad" ]; then mv "$launcher.before-richpad" "$launcher"; fi
+```
+
 ## Linux — build from source
 
 RichPad uses the system WebKitGTK for rendering, so on Linux you need the
@@ -61,8 +111,8 @@ sudo dnf install webkit2gtk4.1-devel gcc-c++ curl wget file libxdo-devel \
 **Arch:**
 
 ```bash
-sudo pacman -S webkit2gtk-4.1 base-devel curl wget file libxdo \
-  openssl appindicator-gtk3 librsvg
+sudo pacman -S webkit2gtk-4.1 base-devel curl wget file xdotool \
+  openssl libayatana-appindicator librsvg
 ```
 
 ### 2. Install Rust
@@ -76,7 +126,7 @@ source "$HOME/.cargo/env"
 
 ```bash
 cd src-tauri
-cargo build --release
+cargo build --release --locked
 ```
 
 The executable is written to `src-tauri/target/release/richpad2`. Run it with:
@@ -85,7 +135,10 @@ The executable is written to `src-tauri/target/release/richpad2`. Run it with:
 ./target/release/richpad2
 ```
 
-To bundle a proper `.deb` / `.AppImage` / `.rpm` package instead, install the
+To install your local build in the application menu, run `bash ../linux/install.sh`
+from `src-tauri`.
+
+To bundle a `.deb` / `.AppImage` / `.rpm` package instead, install the
 Tauri CLI (`cargo install tauri-cli`) and run `cargo tauri build` from the
 `src-tauri` folder; the packages land in `src-tauri/target/release/bundle/`.
 
